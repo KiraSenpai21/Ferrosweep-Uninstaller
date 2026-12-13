@@ -1,12 +1,12 @@
 //! What the GUI talks to: the real system, or a demo with sample data
 //! (`ferrosweep-gui --demo`) for trying the interface anywhere.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use ferrosweep::backup::{self, Entry, Manifest, Report};
 use ferrosweep::model::{
     Confidence, Hive, InstalledApp, Leftover, RegPath, RestorePoint, ScanLevel, Target,
 };
-use ferrosweep::{cmdline, ops, platform};
+use ferrosweep::{cmdline, ops, platform, startup};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -33,6 +33,9 @@ pub trait Backend: Send + Sync + 'static {
     fn restore(&self, id: &str) -> Result<Vec<String>>;
     fn delete_backup(&self, id: &str) -> Result<()>;
     fn is_elevated(&self) -> bool;
+    fn list_startup(&self) -> Result<Vec<startup::Entry>>;
+    fn set_startup_enabled(&self, entry: &startup::Entry, enabled: bool) -> Result<()>;
+    fn remove_startup(&self, entry: &startup::Entry) -> Result<Report>;
     fn is_demo(&self) -> bool {
         false
     }
@@ -99,6 +102,21 @@ impl Backend for Real {
     fn is_elevated(&self) -> bool {
         platform::is_elevated()
     }
+
+    fn list_startup(&self) -> Result<Vec<startup::Entry>> {
+        platform::list_startup()
+    }
+
+    fn set_startup_enabled(&self, entry: &startup::Entry, enabled: bool) -> Result<()> {
+        platform::set_startup_enabled(entry, enabled)
+    }
+
+    fn remove_startup(&self, entry: &startup::Entry) -> Result<Report> {
+        let item = entry
+            .as_leftover()
+            .context("services are not removed here; uninstall their program instead")?;
+        backup::remove(&format!("Start-up entry {}", entry.name), &[item])
+    }
 }
 
 // ------------------------------------------------------------------ demo
@@ -106,6 +124,61 @@ impl Backend for Real {
 pub struct Demo {
     apps: Mutex<Vec<InstalledApp>>,
     backups: Mutex<Vec<Manifest>>,
+    startup: Mutex<Vec<startup::Entry>>,
+}
+
+fn demo_startup() -> Vec<startup::Entry> {
+    let run = |hive, name: &str, cmd: &str, enabled, missing| startup::Entry {
+        name: name.into(),
+        command: cmd.into(),
+        source: startup::Source::Registry {
+            key: RegPath::new(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"),
+            value: name.into(),
+            once: false,
+        },
+        enabled,
+        file: Some(
+            cmd.trim_matches('"')
+                .split("\" ")
+                .next()
+                .unwrap_or(cmd)
+                .into(),
+        ),
+        missing,
+    };
+    vec![
+        run(Hive::CurrentUser, "NimbusSync", r#""C:\Users\you\AppData\Local\Nimbus\nimbus.exe" --background"#, true, false),
+        run(Hive::CurrentUser, "KestrelMailNotifier", r#""C:\Users\you\AppData\Local\Kestrel\notify.exe""#, false, false),
+        run(Hive::LocalMachine, "HarborVPN", r#""C:\Program Files\Harbor VPN\harbor-tray.exe""#, true, false),
+        run(Hive::LocalMachine, "OldWidgetronTray", r#""C:\Program Files\Widgetron\tray.exe""#, true, true),
+        startup::Entry {
+            name: "Orbit Screenshot Tool".into(),
+            command: r"C:\Users\you\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Orbit Screenshot Tool.lnk".into(),
+            source: startup::Source::Folder {
+                path: PathBuf::from(r"C:\Users\you\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\Orbit Screenshot Tool.lnk"),
+                all_users: false,
+            },
+            enabled: true,
+            file: None,
+            missing: false,
+        },
+        startup::Entry {
+            name: "Driftwood Updater".into(),
+            command: r#""C:\Program Files\Driftwood\updater.exe" --logon"#.into(),
+            source: startup::Source::Task { path: r"\Driftwood\Driftwood Updater".into() },
+            enabled: true,
+            file: Some(r"C:\Program Files\Driftwood\updater.exe".into()),
+            missing: false,
+        },
+        startup::Entry {
+            name: "CodeLoom Licensing Service".into(),
+            command: r#""C:\Program Files\CodeLoom IDE\licensing.exe""#.into(),
+            source: startup::Source::Service { name: "CodeLoomLicensing".into() },
+            enabled: true,
+            file: Some(r"C:\Program Files\CodeLoom IDE\licensing.exe".into()),
+            missing: false,
+        },
+    ]
 }
 
 fn sample(
@@ -264,6 +337,7 @@ impl Demo {
         Self {
             apps: Mutex::new(apps),
             backups: Mutex::new(Vec::new()),
+            startup: Mutex::new(demo_startup()),
         }
     }
 }
@@ -377,6 +451,33 @@ impl Backend for Demo {
 
     fn is_elevated(&self) -> bool {
         true
+    }
+
+    fn list_startup(&self) -> Result<Vec<startup::Entry>> {
+        std::thread::sleep(Duration::from_millis(400));
+        Ok(self.startup.lock().unwrap().clone())
+    }
+
+    fn set_startup_enabled(&self, entry: &startup::Entry, enabled: bool) -> Result<()> {
+        for e in self
+            .startup
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter(|e| e.source == entry.source)
+        {
+            e.enabled = enabled;
+        }
+        Ok(())
+    }
+
+    fn remove_startup(&self, entry: &startup::Entry) -> Result<Report> {
+        self.startup
+            .lock()
+            .unwrap()
+            .retain(|e| e.source != entry.source);
+        let items: Vec<Leftover> = entry.as_leftover().into_iter().collect();
+        self.remove(&format!("Start-up entry {}", entry.name), &items)
     }
 
     fn is_demo(&self) -> bool {

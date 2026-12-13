@@ -4,7 +4,7 @@ use crate::cmdline::{self, Command};
 use crate::leftovers::{self, path_within, ScanRoot};
 use crate::matcher::{AppMatcher, MatchStrength};
 use crate::model::{Confidence, Hive, InstalledApp, Leftover, RegPath, RestorePoint, Target};
-use crate::winfmt;
+use crate::{startup, winfmt};
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
@@ -1169,4 +1169,197 @@ pub fn delete_firewall_rule(id: &str) -> Result<()> {
     // The firewall does not know the rule (or PowerShell failed): remove
     // its stored definition directly.
     delete_registry_value(&firewall_rules_key(), id)
+}
+
+// ------------------------------------------------------ startup manager
+
+fn startup_file(command: &str) -> (Option<String>, bool) {
+    let root = std::env::var("SystemRoot").ok();
+    let file = cmdline::target_file(command, root.as_deref());
+    let missing = file.as_deref().is_some_and(|f| !Path::new(f).exists());
+    (file, missing)
+}
+
+fn approved_enabled(entry: &startup::Entry) -> bool {
+    let Some((key, value)) = entry.approved_switch() else {
+        return true;
+    };
+    open(&key)
+        .and_then(|k| k.get_raw_value(&value))
+        .map(|v| winfmt::approved_is_enabled(&v.bytes))
+        .unwrap_or(true)
+}
+
+/// Everything that starts with Windows.
+pub fn list_startup() -> Result<Vec<startup::Entry>> {
+    let mut out = Vec::new();
+    let run = r"SOFTWARE\Microsoft\Windows\CurrentVersion";
+    let wow = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion";
+    let keys = [
+        (Hive::CurrentUser, run, false),
+        (Hive::LocalMachine, run, false),
+        (Hive::LocalMachine, wow, false),
+        (Hive::CurrentUser, run, true),
+        (Hive::LocalMachine, run, true),
+        (Hive::LocalMachine, wow, true),
+    ];
+    for (hive, base, once) in keys {
+        let key = RegPath::new(
+            hive,
+            format!(r"{base}\{}", if once { "RunOnce" } else { "Run" }),
+        );
+        let Ok(k) = open(&key) else { continue };
+        for (value, _) in k.enum_values().flatten() {
+            let command = get_str(&k, &value).unwrap_or_default();
+            let (file, missing) = startup_file(&command);
+            let mut e = startup::Entry {
+                name: if value.is_empty() {
+                    "(default)".into()
+                } else {
+                    value.clone()
+                },
+                command,
+                source: startup::Source::Registry {
+                    key: key.clone(),
+                    value,
+                    once,
+                },
+                enabled: true,
+                file,
+                missing,
+            };
+            e.enabled = approved_enabled(&e);
+            out.push(e);
+        }
+    }
+
+    let folder = r"Microsoft\Windows\Start Menu\Programs\Startup";
+    let folders = [
+        (env_path("APPDATA").map(|p| p.join(folder)), false),
+        (env_path("ProgramData").map(|p| p.join(folder)), true),
+    ];
+    for (dir, all_users) in folders {
+        let Some(dir) = dir else { continue };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for f in entries.flatten() {
+            let path = f.path();
+            let name = f.file_name().to_string_lossy().into_owned();
+            if !path.is_file() || name.eq_ignore_ascii_case("desktop.ini") {
+                continue;
+            }
+            let mut e = startup::Entry {
+                name: path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or(name),
+                command: path.display().to_string(),
+                source: startup::Source::Folder {
+                    path: path.clone(),
+                    all_users,
+                },
+                enabled: true,
+                file: Some(path.display().to_string()),
+                missing: false,
+            };
+            e.enabled = approved_enabled(&e);
+            out.push(e);
+        }
+    }
+
+    for (path, task) in scheduled_tasks().into_iter().filter(|(_, t)| t.at_startup) {
+        let Some((cmd, args)) = task.actions.first() else {
+            continue;
+        };
+        let (file, missing) = startup_file(cmd);
+        out.push(startup::Entry {
+            name: path.rsplit('\\').next().unwrap_or(&path).to_string(),
+            command: format!("{cmd} {args}").trim().to_string(),
+            source: startup::Source::Task { path },
+            enabled: task.enabled,
+            file,
+            missing,
+        });
+    }
+
+    // Third-party services that start automatically (or were switched off here).
+    let services = RegPath::new(Hive::LocalMachine, SERVICES);
+    if let Ok(k) = open(&services) {
+        let windows = std::env::var("SystemRoot")
+            .unwrap_or_default()
+            .to_lowercase();
+        for name in k.enum_keys().flatten() {
+            let Ok(sk) = k.open_subkey_with_flags(&name, KEY_READ | KEY_WOW64_64KEY) else {
+                continue;
+            };
+            let start = get_u32(&sk, "Start");
+            let kind = get_u32(&sk, "Type").unwrap_or(0);
+            if !matches!(start, Some(2) | Some(4)) || kind & 0x30 == 0 {
+                continue;
+            }
+            let Some(image) = get_str(&sk, "ImagePath") else {
+                continue;
+            };
+            let (file, missing) = startup_file(&image);
+            let Some(f) = file.as_deref() else { continue };
+            if !windows.is_empty() && f.to_lowercase().starts_with(&windows) {
+                continue;
+            }
+            let display = get_str(&sk, "DisplayName").filter(|d| !d.starts_with('@'));
+            out.push(startup::Entry {
+                name: display.unwrap_or_else(|| name.clone()),
+                command: image,
+                source: startup::Source::Service { name },
+                enabled: start == Some(2),
+                file,
+                missing,
+            });
+        }
+    }
+    out.sort_by_key(|e| e.name.to_lowercase());
+    Ok(out)
+}
+
+/// Turn a start-up entry on or off, the way Task Manager does for registry
+/// and folder entries.
+pub fn set_startup_enabled(entry: &startup::Entry, enabled: bool) -> Result<()> {
+    match &entry.source {
+        startup::Source::Task { path } => set_task_enabled(path, enabled),
+        startup::Source::Service { name } => {
+            let out = std::process::Command::new("sc.exe")
+                .args([
+                    "config",
+                    name,
+                    "start=",
+                    if enabled { "auto" } else { "disabled" },
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .context("starting sc.exe")?;
+            if !out.status.success() {
+                bail!("could not change service {name}; this needs administrator rights");
+            }
+            Ok(())
+        }
+        _ => {
+            let (key, value) = entry
+                .approved_switch()
+                .context("this entry cannot be switched off; remove it instead")?;
+            let (k, _) = root(key.hive)
+                .create_subkey_with_flags(&key.path, KEY_ALL_ACCESS | KEY_WOW64_64KEY)
+                .with_context(|| {
+                    format!("opening {key} (entries for all users need administrator rights)")
+                })?;
+            let bytes = winfmt::approved_value(enabled, winfmt::filetime_now());
+            k.set_raw_value(
+                &value,
+                &winreg::RegValue {
+                    bytes,
+                    vtype: REG_BINARY,
+                },
+            )
+            .with_context(|| format!("writing {key}"))
+        }
+    }
 }

@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 use ferrosweep::matcher::AppMatcher;
 use ferrosweep::model::{Confidence, Hive, InstalledApp, Leftover, RestorePoint, ScanLevel};
 use ferrosweep::ops::{find_leftovers, find_leftovers_many, human_size, installed_apps};
-use ferrosweep::{backup, cmdline, leftovers, platform};
+use ferrosweep::{backup, cmdline, leftovers, platform, startup};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -78,12 +78,36 @@ enum Cmd {
         #[command(flatten)]
         opts: CleanOpts,
     },
+    /// Show and control what starts with Windows.
+    Startup {
+        #[command(subcommand)]
+        action: Option<StartupCmd>,
+    },
     /// List backups of removed leftovers.
     Backups,
     /// Put back everything removed in one backup.
     Restore { id: String },
     /// Delete a backup permanently.
     DeleteBackup { id: String },
+}
+
+#[derive(Subcommand)]
+enum StartupCmd {
+    /// List everything that starts with Windows (the default).
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop an entry from starting with Windows, without deleting it.
+    Disable { name: String },
+    /// Let a switched-off entry start with Windows again.
+    Enable { name: String },
+    /// Delete an entry (after backing it up).
+    Remove {
+        name: String,
+        #[arg(short, long)]
+        yes: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -140,6 +164,7 @@ fn run(cli: Cli) -> Result<()> {
             path,
             opts,
         } => cmd_force(&name, publisher.as_deref(), path, &opts),
+        Cmd::Startup { action } => cmd_startup(action.unwrap_or(StartupCmd::List { json: false })),
         Cmd::Backups => cmd_backups(),
         Cmd::Restore { id } => cmd_restore(&id),
         Cmd::DeleteBackup { id } => {
@@ -610,6 +635,84 @@ fn cmd_force(
     }
     println!("Forced removal of the traces of {}.", app.name);
     clean(&app, opts)
+}
+
+fn one_startup_entry(entries: &[startup::Entry], query: &str) -> Result<startup::Entry> {
+    match startup::find(entries, query).as_slice() {
+        [] => bail!("no start-up entry matches {query:?} (try `ferrosweep startup`)"),
+        [one] => Ok((*one).clone()),
+        many => {
+            let names: Vec<String> = many
+                .iter()
+                .map(|e| format!("  {} ({})", e.name, e.location()))
+                .collect();
+            bail!(
+                "{query:?} matches several entries; use the full name:\n{}",
+                names.join("\n")
+            )
+        }
+    }
+}
+
+fn cmd_startup(action: StartupCmd) -> Result<()> {
+    let entries = platform::list_startup()?;
+    match action {
+        StartupCmd::List { json } => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+                return Ok(());
+            }
+            for e in &entries {
+                let state = if e.enabled { "on " } else { "off" };
+                let missing = if e.missing {
+                    "  [program file missing]"
+                } else {
+                    ""
+                };
+                println!("{state}  {}  ({}){missing}", e.name, e.location());
+                println!("       {}", e.command);
+            }
+            println!(
+                "\n{} entr(ies). Turn one off with `ferrosweep startup disable <NAME>`.",
+                entries.len()
+            );
+        }
+        StartupCmd::Disable { name } => {
+            let e = one_startup_entry(&entries, &name)?;
+            platform::set_startup_enabled(&e, false)?;
+            println!("{} will no longer start with Windows.", e.name);
+        }
+        StartupCmd::Enable { name } => {
+            let e = one_startup_entry(&entries, &name)?;
+            platform::set_startup_enabled(&e, true)?;
+            println!("{} will start with Windows again.", e.name);
+        }
+        StartupCmd::Remove { name, yes } => {
+            let e = one_startup_entry(&entries, &name)?;
+            let item = e
+                .as_leftover()
+                .context("services are not removed here; uninstall their program instead")?;
+            if !yes
+                && !confirm(&format!(
+                    "Remove start-up entry {} ({})?",
+                    e.name,
+                    e.location()
+                ))?
+            {
+                println!("Cancelled.");
+                return Ok(());
+            }
+            let report = backup::remove(&format!("Start-up entry {}", e.name), &[item])?;
+            if let Some((what, why)) = report.failed.first() {
+                bail!("could not remove {what}: {why}");
+            }
+            println!("Removed {}.", e.name);
+            if let Some(id) = report.backup_id {
+                println!("A backup was kept. To undo: ferrosweep restore {id}");
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cmd_backups() -> Result<()> {

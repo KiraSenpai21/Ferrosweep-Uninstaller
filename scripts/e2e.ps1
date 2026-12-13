@@ -131,4 +131,24 @@ Check ($LASTEXITCODE -eq 0) 'scheduled task restored'
 Check (RegExists $fwRules 'FerrosweepTestRule') 'firewall rule restored'
 schtasks.exe /Delete /TN '\Widgetron\Updater' /F | Out-Null
 reg.exe delete $fwRules /v FerrosweepTestRule /f | Out-Null
+# --- startup manager
+$approved = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
+Set-ItemProperty $runKey FerrosweepStartupTest 'C:\Windows\System32\notepad.exe'
+$list = & $Exe startup list | Out-String
+Check ($list -match 'FerrosweepStartupTest') 'startup entry listed'
+& $Exe startup disable FerrosweepStartupTest | Out-Null
+Check ($LASTEXITCODE -eq 0) 'startup entry disabled'
+$flag = (Get-ItemProperty $approved -Name FerrosweepStartupTest).FerrosweepStartupTest
+Check ($flag[0] -eq 3) 'Task Manager switch says off'
+& $Exe startup enable FerrosweepStartupTest | Out-Null
+$flag = (Get-ItemProperty $approved -Name FerrosweepStartupTest).FerrosweepStartupTest
+Check ($flag[0] -eq 2) 'Task Manager switch says on'
+$out = & $Exe startup remove FerrosweepStartupTest --yes | Out-String
+Check ($null -eq (Get-ItemProperty $runKey -Name FerrosweepStartupTest -ErrorAction SilentlyContinue)) 'startup entry removed'
+$id = [regex]::Match($out, 'ferrosweep restore (\S+)').Groups[1].Value
+& $Exe restore $id | Out-Null
+Check ((Get-ItemProperty $runKey -Name FerrosweepStartupTest -ErrorAction SilentlyContinue).FerrosweepStartupTest -eq 'C:\Windows\System32\notepad.exe') 'startup entry restored'
+Remove-ItemProperty $runKey -Name FerrosweepStartupTest
+Remove-ItemProperty $approved -Name FerrosweepStartupTest -ErrorAction SilentlyContinue
+
 Write-Host 'All end-to-end checks passed.'

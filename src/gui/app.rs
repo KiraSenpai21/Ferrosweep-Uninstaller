@@ -8,6 +8,7 @@ use egui_extras::{Column, TableBuilder};
 use ferrosweep::backup::{Manifest, Report};
 use ferrosweep::model::{Confidence, Hive, InstalledApp, Leftover, RestorePoint, ScanLevel};
 use ferrosweep::ops::{find_app_for_exe, human_size};
+use ferrosweep::startup;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -19,6 +20,7 @@ const ERROR: Color32 = Color32::from_rgb(0xD0, 0x45, 0x45);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Programs,
+    Startup,
     Backups,
 }
 
@@ -66,6 +68,7 @@ enum Task {
     },
     ConfirmDeleteBackup(Manifest),
     PickIntro,
+    ConfirmRemoveStartup(Box<startup::Entry>),
     Picked {
         app: Box<InstalledApp>,
         exe: PathBuf,
@@ -100,6 +103,9 @@ enum Msg {
     },
     Deleted(Result<String, String>),
     Picked(Result<Option<PathBuf>, String>),
+    Startup(Result<Vec<startup::Entry>, String>),
+    /// A start-up entry was changed; the text says how.
+    StartupChanged(Result<String, String>),
 }
 
 /// User actions collected while drawing, applied afterwards.
@@ -128,6 +134,10 @@ enum Action {
     Elevate,
     OpenPick,
     StartPick,
+    LoadStartup,
+    ToggleStartup(Box<startup::Entry>, bool),
+    AskRemoveStartup(Box<startup::Entry>),
+    RemoveStartup(Box<startup::Entry>),
 }
 
 pub struct FerroApp {
@@ -155,6 +165,9 @@ pub struct FerroApp {
     status: String,
     elevated: bool,
     logo: Option<egui::TextureHandle>,
+    startup: Vec<startup::Entry>,
+    startup_error: Option<String>,
+    startup_loading: bool,
 }
 
 fn app_key(a: &InstalledApp) -> String {
@@ -268,6 +281,9 @@ impl FerroApp {
                     );
                     ctx.load_texture("logo", image, egui::TextureOptions::LINEAR)
                 }),
+            startup: Vec::new(),
+            startup_error: None,
+            startup_loading: false,
         };
         app.refresh(ctx);
         app
@@ -297,6 +313,11 @@ impl FerroApp {
     fn refresh(&mut self, ctx: &egui::Context) {
         self.loading = true;
         self.spawn(ctx, |b, _| Msg::Apps(b.list_apps().map_err(err)));
+    }
+
+    fn load_startup(&mut self, ctx: &egui::Context) {
+        self.startup_loading = true;
+        self.spawn(ctx, |b, _| Msg::Startup(b.list_startup().map_err(err)));
     }
 
     fn load_backups(&mut self, ctx: &egui::Context) {
@@ -522,6 +543,23 @@ impl FerroApp {
                 };
                 self.load_backups(ctx);
             }
+            Msg::Startup(r) => {
+                self.startup_loading = false;
+                match r {
+                    Ok(list) => {
+                        self.startup = list;
+                        self.startup_error = None;
+                    }
+                    Err(e) => self.startup_error = Some(e),
+                }
+            }
+            Msg::StartupChanged(r) => {
+                match r {
+                    Ok(text) => self.status = text,
+                    Err(e) => self.finish("Could not change the start-up entry", vec![e]),
+                }
+                self.load_startup(ctx);
+            }
             Msg::Picked(result) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -713,6 +751,37 @@ impl FerroApp {
                 }
             }
             Action::OpenPick => self.task = Task::PickIntro,
+            Action::LoadStartup => self.load_startup(ctx),
+            Action::ToggleStartup(entry, on) => {
+                self.spawn(ctx, move |b, _| {
+                    let r = b.set_startup_enabled(&entry, on).map_err(err).map(|_| {
+                        if on {
+                            format!("{} will start with Windows again.", entry.name)
+                        } else {
+                            format!("{} will no longer start with Windows.", entry.name)
+                        }
+                    });
+                    Msg::StartupChanged(r)
+                });
+            }
+            Action::AskRemoveStartup(entry) => self.task = Task::ConfirmRemoveStartup(entry),
+            Action::RemoveStartup(entry) => {
+                self.task = Task::None;
+                self.spawn(ctx, move |b, _| {
+                    let r = b.remove_startup(&entry).map_err(err).and_then(|report| {
+                        match (report.failed.first(), report.backup_id) {
+                            (Some((what, why)), _) => {
+                                Err(format!("Could not remove {what}: {why}"))
+                            }
+                            (None, Some(id)) => {
+                                Ok(format!("Removed {} (backup {id}).", entry.name))
+                            }
+                            (None, None) => Ok(format!("{} was already gone.", entry.name)),
+                        }
+                    });
+                    Msg::StartupChanged(r)
+                });
+            }
             Action::StartPick => {
                 self.notes.clear();
                 self.task = Task::Busy {
@@ -771,11 +840,18 @@ impl FerroApp {
             }
             ui.label(RichText::new("Ferrosweep").size(20.0).strong().color(ACCENT));
             ui.add_space(16.0);
-            for (page, label) in [(Page::Programs, "Programs"), (Page::Backups, "Backups")] {
+            for (page, label) in [
+                (Page::Programs, "Programs"),
+                (Page::Startup, "Startup"),
+                (Page::Backups, "Backups"),
+            ] {
                 if ui.selectable_label(self.page == page, RichText::new(label).size(15.0)).clicked() {
                     self.page = page;
                     if page == Page::Backups {
                         actions.push(Action::LoadBackups);
+                    }
+                    if page == Page::Startup {
+                        actions.push(Action::LoadStartup);
                     }
                 }
             }
@@ -1125,6 +1201,101 @@ impl FerroApp {
         );
     }
 
+    fn startup_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            ui.label("Programs that start with Windows. Untick one to stop it starting (it stays installed); remove broken entries whose program is gone.");
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Refresh").clicked() {
+                actions.push(Action::LoadStartup);
+            }
+            if self.startup_loading {
+                ui.spinner();
+            }
+            let off = self.startup.iter().filter(|e| !e.enabled).count();
+            let missing = self.startup.iter().filter(|e| e.missing).count();
+            ui.label(
+                RichText::new(format!(
+                    "{} entries, {off} switched off",
+                    self.startup.len()
+                ))
+                .weak(),
+            );
+            if missing > 0 {
+                ui.colored_label(ERROR, format!("{missing} with a missing program"));
+            }
+        });
+        ui.add_space(4.0);
+        if let Some(e) = &self.startup_error {
+            ui.colored_label(ERROR, format!("Could not read the start-up entries: {e}"));
+            return;
+        }
+        let available = ui.available_height();
+        TableBuilder::new(ui)
+            .id_salt("startup")
+            .striped(true)
+            .resizable(true)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::exact(34.0))
+            .column(Column::initial(220.0).at_least(120.0).clip(true))
+            .column(Column::initial(200.0).at_least(100.0).clip(true))
+            .column(Column::remainder().at_least(200.0).clip(true))
+            .column(Column::exact(80.0))
+            .max_scroll_height(available)
+            .header(24.0, |mut row| {
+                for h in ["On", "Name", "Where", "Command", ""] {
+                    row.col(|ui| {
+                        ui.label(RichText::new(h).strong());
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(28.0, self.startup.len(), |mut row| {
+                    let e = &self.startup[row.index()];
+                    row.col(|ui| {
+                        let mut on = e.enabled;
+                        let tip = if e.can_toggle() {
+                            "Start with Windows"
+                        } else {
+                            "Runs once at the next start; it can only be removed"
+                        };
+                        if ui
+                            .add_enabled(e.can_toggle(), egui::Checkbox::without_text(&mut on))
+                            .on_hover_text(tip)
+                            .changed()
+                        {
+                            actions.push(Action::ToggleStartup(Box::new(e.clone()), on));
+                        }
+                    });
+                    row.col(|ui| {
+                        let name = RichText::new(e.name.as_str());
+                        ui.add(
+                            egui::Label::new(if e.enabled { name } else { name.weak() }).truncate(),
+                        );
+                    });
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(e.location()).truncate());
+                    });
+                    row.col(|ui| {
+                        if e.missing {
+                            ui.colored_label(ERROR, "Program missing").on_hover_text(
+                                "The file it starts no longer exists. Removing the entry is safe.",
+                            );
+                        }
+                        ui.add(
+                            egui::Label::new(RichText::new(e.command.as_str()).weak()).truncate(),
+                        )
+                        .on_hover_text(e.command.as_str());
+                    });
+                    row.col(|ui| {
+                        if e.can_remove() && ui.button("Remove").clicked() {
+                            actions.push(Action::AskRemoveStartup(Box::new(e.clone())));
+                        }
+                    });
+                });
+            });
+    }
+
     fn backups_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.label("Everything Ferrosweep removes is backed up first. Restore a cleanup to put its files and registry entries back.");
         ui.add_space(6.0);
@@ -1203,6 +1374,7 @@ impl FerroApp {
                 | Task::ConfirmDeleteBackup(_)
                 | Task::PickIntro
                 | Task::Picked { .. }
+                | Task::ConfirmRemoveStartup(_)
         );
         let response = egui::Modal::new(egui::Id::unique("task")).show(ctx, |ui| match &mut self.task {
             Task::None => {}
@@ -1444,6 +1616,23 @@ impl FerroApp {
                     }
                 });
             }
+            Task::ConfirmRemoveStartup(entry) => {
+                ui.set_width(460.0);
+                ui.heading(format!("Remove {}?", entry.name));
+                ui.add_space(6.0);
+                ui.label(format!("It will no longer start with Windows. ({})", entry.location()));
+                ui.label(RichText::new(entry.command.as_str()).weak());
+                ui.label("The entry is backed up first and can be put back from the Backups page. To keep it but stop it starting, untick it instead.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "Remove").clicked() {
+                        actions.push(Action::RemoveStartup(entry.clone()));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        actions.push(Action::CloseTask);
+                    }
+                });
+            }
             Task::PickIntro => {
                 ui.set_width(460.0);
                 ui.heading("Pick a program by its window");
@@ -1540,6 +1729,7 @@ impl eframe::App for FerroApp {
         }
         egui::CentralPanel::default_margins().show(ui, |ui| match self.page {
             Page::Programs => self.programs_page(ui, &mut actions),
+            Page::Startup => self.startup_page(ui, &mut actions),
             Page::Backups => self.backups_page(ui, &mut actions),
         });
         self.dialog(&ctx, &mut actions);

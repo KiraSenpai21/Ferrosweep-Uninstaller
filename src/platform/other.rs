@@ -98,3 +98,11 @@ pub fn create_restore_point(_description: &str) -> Result<RestorePoint> {
 pub fn pick_window_program(_timeout: std::time::Duration) -> Result<Option<PathBuf>> {
     bail!(UNSUPPORTED)
 }
+
+pub fn list_startup() -> Result<Vec<crate::startup::Entry>> {
+    bail!(UNSUPPORTED)
+}
+
+pub fn set_startup_enabled(_entry: &crate::startup::Entry, _enabled: bool) -> Result<()> {
+    bail!(UNSUPPORTED)
+}
