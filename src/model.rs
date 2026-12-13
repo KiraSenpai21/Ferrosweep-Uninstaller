@@ -168,6 +168,15 @@ pub enum Target {
         name: String,
         key: RegPath,
     },
+    /// A scheduled task, by its path in Task Scheduler (`\\Folder\\Name`).
+    ScheduledTask {
+        path: String,
+    },
+    /// A Windows Firewall rule: its id (the registry value name) and name.
+    FirewallRule {
+        id: String,
+        name: String,
+    },
 }
 
 impl fmt::Display for Target {
@@ -177,6 +186,8 @@ impl fmt::Display for Target {
             Target::RegKey(k) => write!(f, "{k}"),
             Target::RegValue { key, value } => write!(f, "{key}  [value: {value}]"),
             Target::Service { name, key } => write!(f, "{name}  ({key})"),
+            Target::ScheduledTask { path } => write!(f, "{path}"),
+            Target::FirewallRule { id, name } => write!(f, "{name}  [rule {id}]"),
         }
     }
 }
@@ -189,6 +200,8 @@ impl Target {
             Target::RegKey(_) => "reg key",
             Target::RegValue { .. } => "reg value",
             Target::Service { .. } => "service",
+            Target::ScheduledTask { .. } => "task",
+            Target::FirewallRule { .. } => "firewall",
         }
     }
 }

@@ -60,6 +60,33 @@ pub fn delete_service(_name: &str, _key: &RegPath) -> Result<()> {
     bail!(UNSUPPORTED)
 }
 
+pub fn export_registry_value(_key: &RegPath, _value: &str, _dest: &Path) -> Result<()> {
+    bail!(UNSUPPORTED)
+}
+
+pub fn export_task(_path: &str, _dest: &Path) -> Result<()> {
+    bail!(UNSUPPORTED)
+}
+
+pub fn delete_task(_path: &str) -> Result<()> {
+    bail!(UNSUPPORTED)
+}
+
+pub fn import_task(_path: &str, _file: &Path) -> Result<()> {
+    bail!(UNSUPPORTED)
+}
+
+pub fn firewall_rules_key() -> RegPath {
+    RegPath::new(
+        crate::model::Hive::LocalMachine,
+        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules",
+    )
+}
+
+pub fn delete_firewall_rule(_id: &str) -> Result<()> {
+    bail!(UNSUPPORTED)
+}
+
 pub fn import_registry(_file: &Path) -> Result<()> {
     bail!(UNSUPPORTED)
 }

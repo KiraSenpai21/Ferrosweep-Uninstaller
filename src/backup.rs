@@ -17,6 +17,8 @@ pub enum Entry {
     Path { original: PathBuf, stored: PathBuf },
     /// A registry key or value, exported to `reg_file` (relative).
     Registry { target: Target, reg_file: PathBuf },
+    /// A scheduled task, its definition saved to `xml_file` (relative).
+    Task { path: String, xml_file: PathBuf },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,9 +167,39 @@ impl Session {
                     stored,
                 });
             }
+            Target::ScheduledTask { path } => {
+                let xml_file = PathBuf::from(format!("{n:04}-task.xml"));
+                platform::export_task(path, &self.dir.join(&xml_file))?;
+                self.manifest.entries.push(Entry::Task {
+                    path: path.clone(),
+                    xml_file,
+                });
+                self.save()?;
+                platform::delete_task(path)?;
+            }
+            Target::FirewallRule { id, .. } => {
+                let reg_file = PathBuf::from(format!("{n:04}.reg"));
+                let key = platform::firewall_rules_key();
+                platform::export_registry_value(&key, id, &self.dir.join(&reg_file))?;
+                self.manifest.entries.push(Entry::Registry {
+                    target: l.target.clone(),
+                    reg_file,
+                });
+                self.save()?;
+                // A restored rule is back in the registry; the firewall loads
+                // it at the next restart.
+                platform::delete_firewall_rule(id)?;
+            }
             Target::RegKey(key) | Target::RegValue { key, .. } | Target::Service { key, .. } => {
                 let reg_file = PathBuf::from(format!("{n:04}.reg"));
-                platform::export_registry(key, &self.dir.join(&reg_file))?;
+                match &l.target {
+                    // Only the one value, so restoring it leaves the key's other
+                    // values (other programs' entries) alone.
+                    Target::RegValue { value, .. } => {
+                        platform::export_registry_value(key, value, &self.dir.join(&reg_file))?
+                    }
+                    _ => platform::export_registry(key, &self.dir.join(&reg_file))?,
+                }
                 self.manifest.entries.push(Entry::Registry {
                     target: l.target.clone(),
                     reg_file,
@@ -247,6 +279,7 @@ pub fn restore(id: &str) -> Result<Vec<String>> {
                 }
             }
             Entry::Registry { reg_file, .. } => platform::import_registry(&dir.join(reg_file)),
+            Entry::Task { path, xml_file } => platform::import_task(path, &dir.join(xml_file)),
         };
         if let Err(e) = res {
             errors.push(format!("{e:#}"));

@@ -9,3 +9,4 @@ pub mod matcher;
 pub mod model;
 pub mod ops;
 pub mod platform;
+pub mod winfmt;

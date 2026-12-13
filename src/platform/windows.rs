@@ -4,6 +4,7 @@ use crate::cmdline::{self, Command};
 use crate::leftovers::{self, path_within, ScanRoot};
 use crate::matcher::{AppMatcher, MatchStrength};
 use crate::model::{Confidence, Hive, InstalledApp, Leftover, RegPath, RestorePoint, Target};
+use crate::winfmt;
 use anyhow::{bail, Context, Result};
 use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
@@ -379,7 +380,9 @@ pub fn scan_registry(
         let types = s.spawn(|| scan_file_types(m, install_dir));
         let com = s.spawn(|| scan_com_and_shell(m, install_dir));
         let services = s.spawn(|| scan_services(m, install_dir));
-        for h in [types, com, services] {
+        let tasks = s.spawn(|| scan_scheduled_tasks(m, install_dir));
+        let firewall = s.spawn(|| scan_firewall(m, install_dir));
+        for h in [types, com, services, tasks, firewall] {
             out.extend(h.join().unwrap_or_default());
         }
     });
@@ -949,4 +952,221 @@ pub fn pick_window_program(timeout: std::time::Duration) -> Result<Option<PathBu
         }
         std::thread::sleep(Duration::from_millis(15));
     }
+}
+
+// --------------------------------------------- single registry values
+
+/// Save one registry value to a `.reg` file that restores just that value.
+pub fn export_registry_value(key: &RegPath, value: &str, dest: &Path) -> Result<()> {
+    let raw = open(key)
+        .and_then(|k| k.get_raw_value(value))
+        .with_context(|| format!("reading value {value:?} of {key}"))?;
+    let text = winfmt::reg_value_file(&long_name(key), value, raw.vtype as u32, &raw.bytes);
+    std::fs::write(dest, winfmt::utf16_file(&text))
+        .with_context(|| format!("writing {}", dest.display()))
+}
+
+// ---------------------------------------------------- scheduled tasks
+
+/// Where Task Scheduler keeps task definitions (one XML file per task).
+fn tasks_folder() -> Option<PathBuf> {
+    std::env::var_os("SystemRoot").map(|r| PathBuf::from(r).join(r"System32\Tasks"))
+}
+
+/// Every task definition, as (task path, parsed definition). Windows' own
+/// tasks (the `\Microsoft` folder) are skipped. Reading needs
+/// administrator rights for tasks of other users and the system.
+pub fn scheduled_tasks() -> Vec<(String, winfmt::TaskInfo)> {
+    let Some(root) = tasks_folder() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in walkdir::WalkDir::new(&root)
+        .min_depth(1)
+        .into_iter()
+        .filter_entry(|e| {
+            !(e.depth() == 1
+                && e.file_type().is_dir()
+                && e.file_name().eq_ignore_ascii_case("Microsoft"))
+        })
+        .flatten()
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(&root) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        let path = format!("\\{}", rel.to_string_lossy().replace('/', "\\"));
+        out.push((path, winfmt::parse_task_xml(&winfmt::decode_text(&bytes))));
+    }
+    out
+}
+
+/// Tasks that run the app's programs, or are named after it and run a
+/// program that is gone.
+fn scan_scheduled_tasks(m: &AppMatcher, install_dir: Option<&Path>) -> Vec<Leftover> {
+    let root = std::env::var("SystemRoot").ok();
+    let mut out = Vec::new();
+    for (path, task) in scheduled_tasks() {
+        if task.actions.is_empty() {
+            continue;
+        }
+        let runs_app = task
+            .actions
+            .iter()
+            .any(|(cmd, _)| points_into(cmd, install_dir));
+        let named = path
+            .split('\\')
+            .filter(|p| !p.is_empty())
+            .any(|p| m.is_app_name(p));
+        let all_gone = task.actions.iter().all(|(cmd, _)| {
+            cmdline::target_file(cmd, root.as_deref()).is_some_and(|f| !Path::new(&f).exists())
+        });
+        let (confidence, reason) = if runs_app {
+            (
+                Confidence::High,
+                "scheduled task that runs the app's program",
+            )
+        } else if named && all_gone {
+            (
+                Confidence::Medium,
+                "scheduled task named after the app, whose program is gone",
+            )
+        } else {
+            continue;
+        };
+        out.push(Leftover {
+            target: Target::ScheduledTask { path },
+            confidence,
+            reason: reason.into(),
+            size: None,
+            owner: None,
+        });
+    }
+    out
+}
+
+fn schtasks(args: &[&str]) -> Result<()> {
+    let out = std::process::Command::new("schtasks.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("starting schtasks.exe")?;
+    if !out.status.success() {
+        let text = String::from_utf8_lossy(&out.stderr);
+        bail!(
+            "schtasks failed: {}",
+            text.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("unknown error")
+        );
+    }
+    Ok(())
+}
+
+/// Save a task's definition (its XML file, exactly as Windows stores it).
+pub fn export_task(path: &str, dest: &Path) -> Result<()> {
+    let root = tasks_folder().context("SystemRoot is not set")?;
+    let file = root.join(path.trim_start_matches('\\'));
+    std::fs::copy(&file, dest).with_context(|| format!("saving task {path}"))?;
+    Ok(())
+}
+
+pub fn delete_task(path: &str) -> Result<()> {
+    schtasks(&["/Delete", "/TN", path, "/F"]).with_context(|| format!("deleting task {path}"))
+}
+
+pub fn import_task(path: &str, file: &Path) -> Result<()> {
+    let file = file.to_string_lossy();
+    schtasks(&["/Create", "/TN", path, "/XML", &file, "/F"])
+        .with_context(|| format!("restoring task {path}"))
+}
+
+pub fn set_task_enabled(path: &str, enabled: bool) -> Result<()> {
+    schtasks(&[
+        "/Change",
+        "/TN",
+        path,
+        if enabled { "/ENABLE" } else { "/DISABLE" },
+    ])
+}
+
+// ----------------------------------------------------- firewall rules
+
+const FIREWALL_RULES: &str =
+    r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
+
+pub fn firewall_rules_key() -> RegPath {
+    RegPath::new(Hive::LocalMachine, FIREWALL_RULES)
+}
+
+/// Firewall rules for the app's programs, or named after it for a program
+/// that is gone.
+fn scan_firewall(m: &AppMatcher, install_dir: Option<&Path>) -> Vec<Leftover> {
+    let mut out = Vec::new();
+    let Ok(k) = open(&firewall_rules_key()) else {
+        return out;
+    };
+    for (id, _) in k.enum_values().flatten() {
+        let Some(data) = get_str(&k, &id) else {
+            continue;
+        };
+        let rule = winfmt::parse_firewall_rule(&data);
+        let Some(app) = rule.app.as_deref() else {
+            continue;
+        };
+        let app_path = cmdline::expand_env(app);
+        let (confidence, reason) = if points_into(&app_path, install_dir) {
+            (Confidence::High, "firewall rule for the app's program")
+        } else if m.is_app_name(&rule.name) && !Path::new(&app_path).exists() {
+            (
+                Confidence::Medium,
+                "firewall rule named after the app, whose program is gone",
+            )
+        } else {
+            continue;
+        };
+        out.push(Leftover {
+            target: Target::FirewallRule {
+                id,
+                name: rule.name,
+            },
+            confidence,
+            reason: reason.into(),
+            size: None,
+            owner: None,
+        });
+    }
+    out
+}
+
+/// Remove a rule through Windows Firewall, so it stops applying at once.
+pub fn delete_firewall_rule(id: &str) -> Result<()> {
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; Remove-NetFirewallRule -Name '{}'",
+        id.replace('\'', "''")
+    );
+    let ok = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if ok {
+        return Ok(());
+    }
+    // The firewall does not know the rule (or PowerShell failed): remove
+    // its stored definition directly.
+    delete_registry_value(&firewall_rules_key(), id)
 }

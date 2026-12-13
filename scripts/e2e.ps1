@@ -62,6 +62,11 @@ RegAdd "$classes\*\shellex\ContextMenuHandlers\Widgetron" '' $clsid
 # The runner's install path has no spaces, so the path needs no inner quotes.
 sc.exe create $service binPath= "$install\bin\widgetron.exe --service" start= demand | Out-Null
 Check ($LASTEXITCODE -eq 0) 'test service created'
+schtasks.exe /Create /TN '\Widgetron\Updater' /TR "$install\bin\widgetron.exe --update" /SC ONLOGON /F | Out-Null
+Check ($LASTEXITCODE -eq 0) 'test scheduled task created'
+New-NetFirewallRule -Name 'FerrosweepTestRule' -DisplayName 'Widgetron' -Direction Inbound `
+    -Program "$install\bin\widgetron.exe" -Action Allow | Out-Null
+$fwRules = 'HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules'
 
 # Second fake program, removed in the same batch.
 New-Item -ItemType Directory -Force "$gizmo\app", $gizmoData | Out-Null
@@ -100,6 +105,9 @@ Check (-not (RegExists "$classes\CLSID\$clsid")) 'COM component removed'
 Check (-not (RegExists "$classes\*\shellex\ContextMenuHandlers\Widgetron")) 'right-click handler removed'
 sc.exe query $service | Out-Null
 Check ($LASTEXITCODE -ne 0) 'service removed'
+schtasks.exe /Query /TN '\Widgetron\Updater' 2>&1 | Out-Null
+Check ($LASTEXITCODE -ne 0) 'scheduled task removed'
+Check ($null -eq (Get-NetFirewallRule -Name 'FerrosweepTestRule' -ErrorAction SilentlyContinue)) 'firewall rule removed'
 
 # --- restore
 $id = [regex]::Match($out, 'ferrosweep restore (\S+)').Groups[1].Value
@@ -117,4 +125,10 @@ Check (RegExists "$classes\*\shellex\ContextMenuHandlers\Widgetron") 'right-clic
 # A restored service is back in the registry; Windows loads it at the next restart.
 Check (RegExists "HKLM\SYSTEM\CurrentControlSet\Services\$service") 'service registration restored'
 reg.exe delete "HKLM\SYSTEM\CurrentControlSet\Services\$service" /f | Out-Null
+schtasks.exe /Query /TN '\Widgetron\Updater' 2>&1 | Out-Null
+Check ($LASTEXITCODE -eq 0) 'scheduled task restored'
+# A restored rule is back in the firewall's store; it applies after a restart.
+Check (RegExists $fwRules 'FerrosweepTestRule') 'firewall rule restored'
+schtasks.exe /Delete /TN '\Widgetron\Updater' /F | Out-Null
+reg.exe delete $fwRules /v FerrosweepTestRule /f | Out-Null
 Write-Host 'All end-to-end checks passed.'
