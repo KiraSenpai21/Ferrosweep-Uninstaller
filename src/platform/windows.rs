@@ -1,0 +1,447 @@
+//! Windows: registry access, uninstaller launching and scan locations.
+
+use crate::cmdline::{self, Command};
+use crate::leftovers::{path_within, ScanRoot};
+use crate::matcher::{AppMatcher, MatchStrength};
+use crate::model::{Confidence, Hive, InstalledApp, Leftover, RegPath, Target};
+use anyhow::{bail, Context, Result};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use winreg::enums::*;
+use winreg::RegKey;
+
+const UNINSTALL: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+const UNINSTALL_WOW: &str = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
+
+/// Keys directly under `SOFTWARE` that are never flagged as a whole.
+const PROTECTED_SOFTWARE_KEYS: &[&str] = &[
+    "classes",
+    "clients",
+    "microsoft",
+    "policies",
+    "registeredapplications",
+    "wow6432node",
+    "odbc",
+    "partner",
+    "defaults",
+    "description",
+    "hardware",
+    "system",
+    "setup",
+    "intel",
+    "nvidia corporation",
+    "amd",
+    "realtek",
+    "google",
+    "apple inc.",
+    "mozilla",
+];
+
+fn root(h: Hive) -> RegKey {
+    RegKey::predef(match h {
+        Hive::LocalMachine => HKEY_LOCAL_MACHINE,
+        Hive::CurrentUser => HKEY_CURRENT_USER,
+    })
+}
+
+fn open(p: &RegPath) -> std::io::Result<RegKey> {
+    root(p.hive).open_subkey_with_flags(&p.path, KEY_READ | KEY_WOW64_64KEY)
+}
+
+fn get_str(k: &RegKey, name: &str) -> Option<String> {
+    k.get_value::<String, _>(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn get_u32(k: &RegKey, name: &str) -> Option<u32> {
+    k.get_value::<u32, _>(name).ok()
+}
+
+pub fn list_apps() -> Result<Vec<InstalledApp>> {
+    let mut apps = Vec::new();
+    let sources = [
+        (Hive::LocalMachine, UNINSTALL),
+        (Hive::LocalMachine, UNINSTALL_WOW),
+        (Hive::CurrentUser, UNINSTALL),
+        (Hive::CurrentUser, UNINSTALL_WOW),
+    ];
+    for (hive, base) in sources {
+        let parent = RegPath::new(hive, base);
+        let Ok(list) = open(&parent) else { continue };
+        for id in list.enum_keys().flatten() {
+            let Ok(k) = list.open_subkey_with_flags(&id, KEY_READ | KEY_WOW64_64KEY) else {
+                continue;
+            };
+            let Some(name) = get_str(&k, "DisplayName") else {
+                continue;
+            };
+            let uninstall_string = get_str(&k, "UninstallString");
+            let is_msi = get_u32(&k, "WindowsInstaller") == Some(1);
+            let release_type = get_str(&k, "ReleaseType")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let is_system = get_u32(&k, "SystemComponent") == Some(1)
+                || get_str(&k, "ParentKeyName").is_some()
+                || release_type.contains("update")
+                || release_type.contains("hotfix")
+                || (uninstall_string.is_none() && !is_msi);
+            apps.push(InstalledApp {
+                registry_key: Some(parent.join(&id)),
+                id,
+                name,
+                version: get_str(&k, "DisplayVersion"),
+                publisher: get_str(&k, "Publisher"),
+                install_location: get_str(&k, "InstallLocation")
+                    .map(|p| PathBuf::from(cmdline::expand_env(p.trim_matches('"')))),
+                uninstall_string,
+                quiet_uninstall_string: get_str(&k, "QuietUninstallString"),
+                install_date: get_str(&k, "InstallDate"),
+                estimated_size_kb: get_u32(&k, "EstimatedSize").map(u64::from),
+                display_icon: get_str(&k, "DisplayIcon"),
+                is_msi,
+                is_system,
+            });
+        }
+    }
+    Ok(apps)
+}
+
+pub fn is_still_installed(app: &InstalledApp) -> bool {
+    app.registry_key.as_ref().is_some_and(|k| open(k).is_ok())
+}
+
+/// Administrator rights are needed to change machine-wide programs.
+pub fn is_elevated() -> bool {
+    root(Hive::LocalMachine)
+        .open_subkey_with_flags("SOFTWARE", KEY_WRITE | KEY_WOW64_64KEY)
+        .is_ok()
+}
+
+/// Run a command and wait for it. Arguments are passed through verbatim,
+/// exactly as the installer registered them.
+pub fn run(cmd: &Command) -> Result<Option<i32>> {
+    let status = std::process::Command::new(&cmd.program)
+        .raw_arg(&cmd.args)
+        .status()
+        .with_context(|| format!("starting {}", cmd.program))?;
+    Ok(status.code())
+}
+
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+pub fn file_scan_roots() -> Vec<ScanRoot> {
+    let mut roots: Vec<ScanRoot> = Vec::new();
+    let mut add = |p: Option<PathBuf>, cap: Confidence| {
+        if let Some(p) = p {
+            if !roots
+                .iter()
+                .any(|r| path_within(&r.path, &p) && path_within(&p, &r.path))
+            {
+                roots.push(ScanRoot::capped(p, cap));
+            }
+        }
+    };
+    let pf = env_path("ProgramW6432").or_else(|| env_path("ProgramFiles"));
+    let pf86 = env_path("ProgramFiles(x86)");
+    let program_data = env_path("ProgramData");
+    let appdata = env_path("APPDATA");
+    let local = env_path("LOCALAPPDATA");
+    let profile = env_path("USERPROFILE");
+    let public = env_path("PUBLIC");
+    let start_menu = r"Microsoft\Windows\Start Menu\Programs";
+
+    add(pf.clone(), Confidence::High);
+    add(pf86.clone(), Confidence::High);
+    add(pf.map(|p| p.join("Common Files")), Confidence::High);
+    add(pf86.map(|p| p.join("Common Files")), Confidence::High);
+    add(program_data.clone(), Confidence::High);
+    add(appdata.clone(), Confidence::High);
+    add(local.clone(), Confidence::High);
+    add(local.as_ref().map(|p| p.join("Programs")), Confidence::High);
+    add(
+        profile.as_ref().map(|p| p.join(r"AppData\LocalLow")),
+        Confidence::High,
+    );
+    add(appdata.map(|p| p.join(start_menu)), Confidence::High);
+    add(program_data.map(|p| p.join(start_menu)), Confidence::High);
+    add(
+        profile.as_ref().map(|p| p.join("Desktop")),
+        Confidence::High,
+    );
+    add(public.map(|p| p.join("Desktop")), Confidence::High);
+    // Temp folders are shared scratch space; documents are user data.
+    add(local.map(|p| p.join("Temp")), Confidence::Medium);
+    add(profile.map(|p| p.join("Documents")), Confidence::Low);
+    roots
+}
+
+pub fn protected_paths() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = [
+        "SystemRoot",
+        "windir",
+        "USERPROFILE",
+        "PUBLIC",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+    ]
+    .into_iter()
+    .filter_map(env_path)
+    .collect();
+    if let Some(drive) = std::env::var_os("SystemDrive") {
+        v.push(PathBuf::from(format!("{}\\Users", drive.to_string_lossy())));
+    }
+    v
+}
+
+fn key_leftover(key: RegPath, confidence: Confidence, reason: &str) -> Leftover {
+    Leftover {
+        target: Target::RegKey(key),
+        confidence,
+        reason: reason.into(),
+        size: None,
+    }
+}
+
+/// Look for the app's keys under `SOFTWARE` (and `SOFTWARE\WOW6432Node`).
+fn scan_software(m: &AppMatcher, out: &mut Vec<Leftover>) {
+    for hive in [Hive::CurrentUser, Hive::LocalMachine] {
+        for base in ["SOFTWARE", r"SOFTWARE\WOW6432Node"] {
+            let parent = RegPath::new(hive, base);
+            let Ok(k) = open(&parent) else { continue };
+            for name in k.enum_keys().flatten() {
+                let protected =
+                    PROTECTED_SOFTWARE_KEYS.contains(&name.to_ascii_lowercase().as_str());
+                let Some(strength) = m.classify(&name) else {
+                    continue;
+                };
+                let key = parent.join(&name);
+                match strength {
+                    MatchStrength::Exact | MatchStrength::Strong if !protected => out.push(
+                        key_leftover(key, Confidence::High, "settings key named after the app"),
+                    ),
+                    MatchStrength::Token if !protected => out.push(key_leftover(
+                        key,
+                        Confidence::Low,
+                        "key shares a word with the app name",
+                    )),
+                    MatchStrength::Publisher => {
+                        scan_publisher_key(m, &k, &key, &name, protected, out)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn scan_publisher_key(
+    m: &AppMatcher,
+    parent: &RegKey,
+    key: &RegPath,
+    name: &str,
+    protected: bool,
+    out: &mut Vec<Leftover>,
+) {
+    let Ok(pk) = parent.open_subkey_with_flags(name, KEY_READ | KEY_WOW64_64KEY) else {
+        return;
+    };
+    let children: Vec<String> = pk.enum_keys().flatten().collect();
+    let has_values = pk.enum_values().next().is_some();
+    let matched: Vec<&String> = children.iter().filter(|c| m.is_app_name(c)).collect();
+    if !protected && !has_values && matched.len() == children.len() {
+        out.push(key_leftover(
+            key.clone(),
+            Confidence::Medium,
+            "publisher key that only holds this app's settings",
+        ));
+        return;
+    }
+    let cap = if protected {
+        Confidence::Medium
+    } else {
+        Confidence::High
+    };
+    for c in matched {
+        out.push(key_leftover(
+            key.join(c),
+            cap,
+            "app key inside the publisher's key",
+        ));
+    }
+}
+
+fn points_into(data: &str, dir: Option<&Path>) -> bool {
+    let Some(dir) = dir else { return false };
+    let dir = dir.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    dir.len() > 3
+        && cmdline::expand_env(data)
+            .to_lowercase()
+            .contains(&format!("{dir}\\"))
+}
+
+/// `App Paths` registrations and `Applications\<exe>` entries.
+fn scan_exe_registrations(m: &AppMatcher, install_dir: Option<&Path>, out: &mut Vec<Leftover>) {
+    let bases = [
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths",
+        r"SOFTWARE\Classes\Applications",
+    ];
+    for hive in [Hive::CurrentUser, Hive::LocalMachine] {
+        for base in bases {
+            let parent = RegPath::new(hive, base);
+            let Ok(k) = open(&parent) else { continue };
+            for exe in k.enum_keys().flatten() {
+                let Ok(sub) = k.open_subkey_with_flags(&exe, KEY_READ | KEY_WOW64_64KEY) else {
+                    continue;
+                };
+                let target = get_str(&sub, "")
+                    .or_else(|| get_str(&sub, "Path"))
+                    .unwrap_or_default();
+                let stem = exe.rsplit_once('.').map_or(exe.as_str(), |(s, _)| s);
+                if points_into(&target, install_dir) {
+                    out.push(key_leftover(
+                        parent.join(&exe),
+                        Confidence::High,
+                        "registers a program from the install folder",
+                    ));
+                } else if m.is_app_name(stem) {
+                    out.push(key_leftover(
+                        parent.join(&exe),
+                        Confidence::Medium,
+                        "registers an executable named after the app",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Start-up entries that launch something from the app.
+fn scan_autostart(m: &AppMatcher, install_dir: Option<&Path>, out: &mut Vec<Leftover>) {
+    let bases = [
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce",
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run",
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
+    ];
+    for hive in [Hive::CurrentUser, Hive::LocalMachine] {
+        for base in bases {
+            let key = RegPath::new(hive, base);
+            let Ok(k) = open(&key) else { continue };
+            for (value, _) in k.enum_values().flatten() {
+                let data = get_str(&k, &value).unwrap_or_default();
+                let confidence = if points_into(&data, install_dir) {
+                    Confidence::High
+                } else if m.is_app_name(&value) {
+                    Confidence::Medium
+                } else {
+                    continue;
+                };
+                out.push(Leftover {
+                    target: Target::RegValue {
+                        key: key.clone(),
+                        value,
+                    },
+                    confidence,
+                    reason: "starts the app when Windows starts".into(),
+                    size: None,
+                });
+            }
+        }
+    }
+}
+
+pub fn scan_registry(
+    app: &InstalledApp,
+    m: &AppMatcher,
+    install_dir: Option<&Path>,
+) -> Vec<Leftover> {
+    let mut out = Vec::new();
+    if let Some(key) = &app.registry_key {
+        if open(key).is_ok() {
+            out.push(key_leftover(
+                key.clone(),
+                Confidence::High,
+                "the app's entry in the installed-programs list",
+            ));
+        }
+    }
+    scan_software(m, &mut out);
+    scan_exe_registrations(m, install_dir, &mut out);
+    scan_autostart(m, install_dir, &mut out);
+    out
+}
+
+fn split_key(key: &RegPath) -> Result<(RegPath, &str)> {
+    let (parent, leaf) = key
+        .path
+        .rsplit_once('\\')
+        .context("refusing to touch a top-level key")?;
+    if !parent.contains('\\') && !parent.eq_ignore_ascii_case("SOFTWARE") {
+        bail!("refusing to delete {key}: too close to the root of the registry");
+    }
+    Ok((RegPath::new(key.hive, parent), leaf))
+}
+
+fn long_name(key: &RegPath) -> String {
+    let hive = match key.hive {
+        Hive::LocalMachine => "HKEY_LOCAL_MACHINE",
+        Hive::CurrentUser => "HKEY_CURRENT_USER",
+    };
+    format!("{hive}\\{}", key.path)
+}
+
+fn reg_exe(args: &[&std::ffi::OsStr]) -> Result<()> {
+    let out = std::process::Command::new("reg.exe")
+        .args(args)
+        .output()
+        .context("starting reg.exe")?;
+    if !out.status.success() {
+        bail!(
+            "reg.exe failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+pub fn export_registry(key: &RegPath, dest: &Path) -> Result<()> {
+    let name = long_name(key);
+    reg_exe(&[
+        "export".as_ref(),
+        name.as_ref(),
+        dest.as_os_str(),
+        "/y".as_ref(),
+        "/reg:64".as_ref(),
+    ])
+    .with_context(|| format!("backing up {key}"))
+}
+
+pub fn import_registry(file: &Path) -> Result<()> {
+    reg_exe(&["import".as_ref(), file.as_os_str(), "/reg:64".as_ref()])
+        .with_context(|| format!("restoring {}", file.display()))
+}
+
+pub fn delete_registry_key(key: &RegPath) -> Result<()> {
+    let (parent, leaf) = split_key(key)?;
+    let pk = root(parent.hive)
+        .open_subkey_with_flags(&parent.path, KEY_ALL_ACCESS | KEY_WOW64_64KEY)
+        .with_context(|| format!("opening {parent} for writing"))?;
+    pk.delete_subkey_all(leaf)
+        .with_context(|| format!("deleting {key}"))
+}
+
+pub fn delete_registry_value(key: &RegPath, value: &str) -> Result<()> {
+    let k = root(key.hive)
+        .open_subkey_with_flags(&key.path, KEY_SET_VALUE | KEY_WOW64_64KEY)
+        .with_context(|| format!("opening {key} for writing"))?;
+    k.delete_value(value)
+        .with_context(|| format!("deleting value {value} of {key}"))
+}

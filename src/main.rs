@@ -1,0 +1,576 @@
+//! Ferrosweep: uninstall Windows programs and clean up what they leave behind.
+
+mod backup;
+mod cmdline;
+mod leftovers;
+mod matcher;
+mod model;
+mod platform;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use matcher::AppMatcher;
+use model::{Confidence, Hive, InstalledApp, Leftover, ScanLevel};
+use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(Parser)]
+#[command(
+    name = "ferrosweep",
+    version,
+    about = "Uninstall programs and sweep away the files and registry entries they leave behind"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List installed programs.
+    List {
+        /// Only programs whose name or publisher contains this text.
+        filter: Option<String>,
+        /// Include system components and updates.
+        #[arg(long)]
+        all: bool,
+        /// Print JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show everything known about one program.
+    Info { app: String },
+    /// Run a program's uninstaller, then remove its leftovers.
+    Uninstall {
+        /// Program name (or part of it) or its registry id.
+        app: String,
+        #[command(flatten)]
+        opts: CleanOpts,
+        /// Run the uninstaller silently when the program supports it.
+        #[arg(long)]
+        quiet: bool,
+        /// Skip the program's own uninstaller and only remove leftovers.
+        #[arg(long)]
+        skip_uninstaller: bool,
+    },
+    /// Look for a program's files and registry entries without changing anything.
+    Scan {
+        app: String,
+        #[arg(long, value_enum, default_value_t = ScanLevel::Standard)]
+        level: ScanLevel,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove the traces of a program that is already gone or whose uninstaller is broken.
+    Force {
+        /// Program name.
+        name: String,
+        /// Publisher, to also find the publisher's folders and keys.
+        #[arg(long)]
+        publisher: Option<String>,
+        /// Folder the program was installed in.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[command(flatten)]
+        opts: CleanOpts,
+    },
+    /// List backups of removed leftovers.
+    Backups,
+    /// Put back everything removed in one backup.
+    Restore { id: String },
+    /// Delete a backup permanently.
+    DeleteBackup { id: String },
+}
+
+#[derive(clap::Args)]
+struct CleanOpts {
+    /// How hard to look for leftovers.
+    #[arg(long, value_enum, default_value_t = ScanLevel::Standard)]
+    level: ScanLevel,
+    /// Do not ask: remove every high and medium confidence leftover.
+    #[arg(short, long)]
+    yes: bool,
+    /// Show what would be removed, change nothing.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+fn main() {
+    if let Err(e) = run(Cli::parse()) {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    match cli.command {
+        Cmd::List { filter, all, json } => cmd_list(filter, all, json),
+        Cmd::Info { app } => cmd_info(&app),
+        Cmd::Uninstall {
+            app,
+            opts,
+            quiet,
+            skip_uninstaller,
+        } => cmd_uninstall(&app, &opts, quiet, skip_uninstaller),
+        Cmd::Scan { app, level, json } => cmd_scan(&app, level, json),
+        Cmd::Force {
+            name,
+            publisher,
+            path,
+            opts,
+        } => cmd_force(&name, publisher.as_deref(), path, &opts),
+        Cmd::Backups => cmd_backups(),
+        Cmd::Restore { id } => cmd_restore(&id),
+        Cmd::DeleteBackup { id } => {
+            backup::delete(&id)?;
+            println!("Deleted backup {id}.");
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn truncate(s: &str, width: usize) -> String {
+    if s.chars().count() <= width {
+        format!("{s:width$}")
+    } else {
+        let mut t: String = s.chars().take(width.saturating_sub(1)).collect();
+        t.push('…');
+        t
+    }
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
+}
+
+fn prompt(question: &str) -> Result<String> {
+    print!("{question}");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    if io::stdin().lock().read_line(&mut line)? == 0 {
+        bail!("no input (stdin closed); use --yes to run unattended");
+    }
+    Ok(line.trim().to_string())
+}
+
+fn confirm(question: &str) -> Result<bool> {
+    let a = prompt(&format!("{question} [y/N] "))?.to_ascii_lowercase();
+    Ok(a == "y" || a == "yes")
+}
+
+fn installed_apps(all: bool) -> Result<Vec<InstalledApp>> {
+    let mut apps = platform::list_apps()?;
+    if !all {
+        apps.retain(|a| !a.is_system);
+    }
+    apps.sort_by_key(|a| a.name.to_lowercase());
+    apps.dedup_by(|a, b| {
+        a.name == b.name && a.version == b.version && a.registry_key == b.registry_key
+    });
+    Ok(apps)
+}
+
+/// Find one program by registry id, exact name or part of the name.
+fn resolve(query: &str) -> Result<InstalledApp> {
+    let apps = installed_apps(true)?;
+    let q = query.to_lowercase();
+    let by_id: Vec<_> = apps
+        .iter()
+        .filter(|a| a.id.eq_ignore_ascii_case(query))
+        .collect();
+    let by_name: Vec<_> = apps.iter().filter(|a| a.name.to_lowercase() == q).collect();
+    let partial: Vec<_> = apps
+        .iter()
+        .filter(|a| !a.is_system && a.name.to_lowercase().contains(&q))
+        .collect();
+    let candidates = [by_id, by_name, partial]
+        .into_iter()
+        .find(|v| !v.is_empty())
+        .unwrap_or_default();
+    match candidates.as_slice() {
+        [] => bail!("no installed program matches {query:?} (try `ferrosweep list`)"),
+        [one] => Ok((*one).clone()),
+        many => {
+            let mut msg = format!(
+                "{query:?} matches {} programs; use the name or the id:\n",
+                many.len()
+            );
+            for a in many {
+                msg.push_str(&format!("  {}  [id: {}]\n", a.name, a.id));
+            }
+            bail!(msg.trim_end().to_string())
+        }
+    }
+}
+
+fn find_leftovers(app: &InstalledApp, level: ScanLevel) -> Vec<Leftover> {
+    let m = AppMatcher::new(app);
+    let dir = leftovers::install_dir(app, &m);
+    let roots = platform::file_scan_roots();
+    let mut found = leftovers::scan_files(&m, dir.as_deref(), &roots, &platform::protected_paths());
+    found.extend(platform::scan_registry(app, &m, dir.as_deref()));
+    let min = level.min_confidence();
+    found.retain(|l| l.confidence >= min);
+    leftovers::finalize(leftovers::dedupe(found))
+}
+
+fn print_leftovers(items: &[Leftover], selected: Option<&[bool]>) {
+    for (i, l) in items.iter().enumerate() {
+        let mark = match selected {
+            Some(sel) if sel[i] => "[x] ",
+            Some(_) => "[ ] ",
+            None => "",
+        };
+        let size = l.size.map(human_size).unwrap_or_default();
+        println!(
+            "{mark}{:>3}. {:<6} {:<9} {:>9}  {}",
+            i + 1,
+            l.confidence.to_string(),
+            l.target.kind_label(),
+            size,
+            l.target
+        );
+        println!("{}            {}", " ".repeat(mark.len()), l.reason);
+    }
+}
+
+/// Parse "1,3-5" into zero-based indexes.
+fn parse_selection(input: &str, len: usize) -> Option<Vec<usize>> {
+    let mut out = Vec::new();
+    for part in input.split([',', ' ']).filter(|p| !p.is_empty()) {
+        let (a, b) = match part.split_once('-') {
+            Some((a, b)) => (
+                a.trim().parse::<usize>().ok()?,
+                b.trim().parse::<usize>().ok()?,
+            ),
+            None => {
+                let n = part.trim().parse::<usize>().ok()?;
+                (n, n)
+            }
+        };
+        if a == 0 || b < a || b > len {
+            return None;
+        }
+        out.extend(a - 1..b);
+    }
+    Some(out)
+}
+
+/// Let the user pick what to remove. Low-confidence items start unselected.
+fn choose(items: Vec<Leftover>, yes: bool) -> Result<Vec<Leftover>> {
+    let mut selected: Vec<bool> = items
+        .iter()
+        .map(|l| l.confidence >= Confidence::Medium)
+        .collect();
+    if yes || !io::stdin().is_terminal() {
+        if !yes {
+            bail!("not running in a terminal; use --yes to remove without asking");
+        }
+        print_leftovers(&items, Some(&selected));
+    } else {
+        loop {
+            print_leftovers(&items, Some(&selected));
+            println!();
+            println!("Low-confidence items are not selected: check them before you add them.");
+            let a = prompt("Numbers (e.g. 2,5-7) toggle items, a = all, none = clear, y = remove selected, n = cancel: ")?;
+            match a.to_ascii_lowercase().as_str() {
+                "y" | "yes" => break,
+                "n" | "no" | "q" | "" => return Ok(Vec::new()),
+                "a" | "all" => selected.iter_mut().for_each(|s| *s = true),
+                "none" => selected.iter_mut().for_each(|s| *s = false),
+                other => match parse_selection(other, items.len()) {
+                    Some(idx) => idx.into_iter().for_each(|i| selected[i] = !selected[i]),
+                    None => println!("Did not understand {other:?}."),
+                },
+            }
+            println!();
+        }
+    }
+    Ok(items
+        .into_iter()
+        .zip(selected)
+        .filter_map(|(l, s)| s.then_some(l))
+        .collect())
+}
+
+fn clean(app: &InstalledApp, opts: &CleanOpts) -> Result<()> {
+    println!("Scanning for leftovers ({:?} scan)…", opts.level);
+    let start = Instant::now();
+    let found = find_leftovers(app, opts.level);
+    println!("Scan took {:.2?}.", start.elapsed());
+    if found.is_empty() {
+        println!("No leftovers found. All clean.");
+        return Ok(());
+    }
+    println!("Found {} leftover item(s):\n", found.len());
+    if opts.dry_run {
+        print_leftovers(&found, None);
+        println!("\nDry run: nothing was changed.");
+        return Ok(());
+    }
+    let chosen = choose(found, opts.yes)?;
+    if chosen.is_empty() {
+        println!("Nothing removed.");
+        return Ok(());
+    }
+    let report = backup::remove(&app.name, &chosen)?;
+    println!("\nRemoved {} item(s).", report.removed);
+    for (what, why) in &report.failed {
+        println!("  could not remove {what}: {why}");
+    }
+    if let Some(id) = report.backup_id {
+        println!("A backup was kept. To undo: ferrosweep restore {id}");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- commands
+
+fn cmd_list(filter: Option<String>, all: bool, json: bool) -> Result<()> {
+    let mut apps = installed_apps(all)?;
+    if let Some(f) = filter {
+        let f = f.to_lowercase();
+        apps.retain(|a| {
+            a.name.to_lowercase().contains(&f)
+                || a.publisher
+                    .as_deref()
+                    .is_some_and(|p| p.to_lowercase().contains(&f))
+        });
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&apps)?);
+        return Ok(());
+    }
+    println!(
+        "{} {} {} {:>9}",
+        truncate("Name", 44),
+        truncate("Version", 16),
+        truncate("Publisher", 26),
+        "Size"
+    );
+    println!("{}", "-".repeat(98));
+    for a in &apps {
+        println!(
+            "{} {} {} {:>9}",
+            truncate(&a.name, 44),
+            truncate(a.version.as_deref().unwrap_or(""), 16),
+            truncate(a.publisher.as_deref().unwrap_or(""), 26),
+            a.estimated_size_kb
+                .map(|k| human_size(k * 1024))
+                .unwrap_or_default()
+        );
+    }
+    println!("\n{} program(s).", apps.len());
+    Ok(())
+}
+
+fn cmd_info(query: &str) -> Result<()> {
+    let app = resolve(query)?;
+    let opt = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
+    println!("Name:             {}", app.name);
+    println!("Version:          {}", opt(&app.version));
+    println!("Publisher:        {}", opt(&app.publisher));
+    println!("Id:               {}", app.id);
+    let m = AppMatcher::new(&app);
+    match (&app.install_location, leftovers::install_dir(&app, &m)) {
+        (Some(p), _) => println!("Install folder:   {}", p.display()),
+        (None, Some(p)) => println!("Install folder:   {} (guessed)", p.display()),
+        (None, None) => println!("Install folder:   -"),
+    }
+    println!("Installed on:     {}", opt(&app.install_date));
+    println!(
+        "Size:             {}",
+        app.estimated_size_kb
+            .map(|k| human_size(k * 1024))
+            .unwrap_or("-".into())
+    );
+    println!(
+        "Windows Installer: {}",
+        if app.is_msi { "yes" } else { "no" }
+    );
+    if let Some(k) = &app.registry_key {
+        println!("Registry entry:   {k}");
+    }
+    println!("Uninstall string: {}", opt(&app.uninstall_string));
+    if let Some(c) = cmdline::uninstall_command(&app, false) {
+        println!("Will run:         \"{}\" {}", c.program, c.args);
+    }
+    Ok(())
+}
+
+/// Many uninstallers start a copy of themselves and exit right away, so
+/// wait a little for the program's entry to disappear.
+fn wait_until_gone(app: &InstalledApp, interactive: bool) -> Result<bool> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if !platform::is_still_installed(app) {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if interactive {
+        prompt("If the uninstaller is still open, finish it there, then press Enter here… ")?;
+    }
+    Ok(!platform::is_still_installed(app))
+}
+
+fn cmd_uninstall(query: &str, opts: &CleanOpts, quiet: bool, skip_uninstaller: bool) -> Result<()> {
+    let app = resolve(query)?;
+    let interactive = !opts.yes && io::stdin().is_terminal();
+    println!("{} {}", app.name, app.version.as_deref().unwrap_or(""));
+    if let Some(p) = &app.publisher {
+        println!("by {p}");
+    }
+    let machine_wide = app
+        .registry_key
+        .as_ref()
+        .is_some_and(|k| k.hive == Hive::LocalMachine);
+    if machine_wide && !platform::is_elevated() {
+        println!(
+            "Warning: this program is installed for all users. Run Ferrosweep as administrator,"
+        );
+        println!("or the uninstaller may fail and machine-wide leftovers cannot be removed.");
+    }
+    if opts.dry_run {
+        if let Some(c) = cmdline::uninstall_command(&app, quiet) {
+            println!("Would run: \"{}\" {}", c.program, c.args);
+        }
+        return clean(&app, opts);
+    }
+    if interactive && !confirm(&format!("Uninstall {}?", app.name))? {
+        println!("Cancelled.");
+        return Ok(());
+    }
+    if !skip_uninstaller {
+        match cmdline::uninstall_command(&app, quiet) {
+            Some(c) => {
+                println!(
+                    "Running the program's uninstaller: \"{}\" {}",
+                    c.program, c.args
+                );
+                let code = platform::run(&c).context("the uninstaller could not be started")?;
+                println!(
+                    "Uninstaller finished (exit code {}).",
+                    code.map_or("unknown".into(), |c| c.to_string())
+                );
+                if !wait_until_gone(&app, interactive)? {
+                    println!("{} still appears to be installed (the uninstaller may have been cancelled).", app.name);
+                    if !interactive || !confirm("Scan for leftovers anyway? Files the program still uses could be removed.")? {
+                        return Ok(());
+                    }
+                }
+            }
+            None => println!(
+                "No uninstaller is registered for this program; removing its traces directly."
+            ),
+        }
+    }
+    clean(&app, opts)
+}
+
+fn cmd_scan(query: &str, level: ScanLevel, json: bool) -> Result<()> {
+    let app = resolve(query)?;
+    let found = find_leftovers(&app, level);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&found)?);
+    } else if found.is_empty() {
+        println!("Nothing found for {}.", app.name);
+    } else {
+        print_leftovers(&found, None);
+        println!("\n{} item(s). Nothing was changed.", found.len());
+    }
+    Ok(())
+}
+
+fn cmd_force(
+    name: &str,
+    publisher: Option<&str>,
+    path: Option<PathBuf>,
+    opts: &CleanOpts,
+) -> Result<()> {
+    // Use the registered entry if there is exactly one (e.g. a broken one),
+    // so it gets removed too.
+    let mut app = match resolve(name) {
+        Ok(a) if a.name.eq_ignore_ascii_case(name) || a.id.eq_ignore_ascii_case(name) => a,
+        _ => InstalledApp::manual(name, publisher, None),
+    };
+    if let Some(p) = publisher {
+        app.publisher = Some(p.to_string());
+    }
+    if let Some(p) = path {
+        let p = std::fs::canonicalize(&p).unwrap_or(p);
+        app.install_location = Some(p);
+    }
+    println!("Forced removal of the traces of {}.", app.name);
+    clean(&app, opts)
+}
+
+fn cmd_backups() -> Result<()> {
+    let list = backup::list()?;
+    if list.is_empty() {
+        println!(
+            "No backups (they are kept in {}).",
+            backup::backup_root().display()
+        );
+        return Ok(());
+    }
+    for m in list {
+        let state = if m.restored { " (restored)" } else { "" };
+        println!(
+            "{}  {}: {} item(s){state}",
+            m.id,
+            m.app_name,
+            m.entries.len()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_restore(id: &str) -> Result<()> {
+    let errors = backup::restore(id)?;
+    if errors.is_empty() {
+        println!("Restored everything from {id}.");
+    } else {
+        println!("Restored {id}, with problems:");
+        for e in errors {
+            println!("  {e}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_parsing() {
+        assert_eq!(parse_selection("1,3-5", 5), Some(vec![0, 2, 3, 4]));
+        assert_eq!(parse_selection("2 4", 5), Some(vec![1, 3]));
+        assert_eq!(parse_selection("0", 5), None);
+        assert_eq!(parse_selection("6", 5), None);
+        assert_eq!(parse_selection("4-2", 5), None);
+        assert_eq!(parse_selection("x", 5), None);
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(1536), "1.5 KB");
+        assert_eq!(human_size(5 * 1024 * 1024), "5.0 MB");
+    }
+}

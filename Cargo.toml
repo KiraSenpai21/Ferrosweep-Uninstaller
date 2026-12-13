@@ -1,0 +1,22 @@
+[package]
+name = "ferrosweep"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "A fast, thorough program uninstaller for Windows that also cleans up leftover files and registry entries"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+walkdir = "2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
