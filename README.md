@@ -8,6 +8,11 @@ Most uninstallers leave things behind: settings in `AppData`, caches in
 uninstaller, then scans for what is left and removes it — with a backup, so
 any removal can be undone.
 
+![Ferrosweep reviewing the leftovers of an uninstalled program](docs/screenshot.png)
+
+Ferrosweep comes as a windowed app (`ferrosweep-gui.exe`) and a
+command-line tool (`ferrosweep.exe`) for scripting.
+
 ## Features
 
 - **Lists installed programs** from every place Windows records them
@@ -29,10 +34,31 @@ any removal can be undone.
   removed; shared publisher folders and keys are only removed when they hold
   nothing but this program's data; core keys such as `SOFTWARE\Microsoft` are
   never removed as a whole.
-- **Fast**: a single ~1 MB executable with no runtime dependencies; folders
-  are scanned in parallel.
+- **Fast**: self-contained executables with no runtime to install; folders
+  are scanned in parallel and slow work never freezes the window.
 
-## Usage
+## Using the app
+
+Start `ferrosweep-gui.exe`. Programs installed for all users need
+administrator rights: if Ferrosweep was not started as administrator, the
+top bar offers **Restart as administrator**.
+
+- **Programs** lists everything installed. Search by name or publisher, sort
+  by clicking a column header, and select a program to see its details.
+- **Uninstall** (or double-click a program) runs its uninstaller, then shows
+  the leftovers it found. Tick what to remove and click **Remove**.
+- **Forced uninstall** skips the program's own uninstaller: use it when the
+  uninstaller is broken or missing.
+- **Scan leftovers only** previews what a program has spread around, without
+  changing anything.
+- **Clean up a deleted program…** finds the traces of a program that is no
+  longer listed, from its name, publisher and install folder.
+- **Backups** lists every cleanup; **Restore** undoes one.
+
+To look around the interface without touching your system (on any OS), run
+`ferrosweep-gui --demo`: it shows sample programs and changes nothing.
+
+## Command line
 
 Run from an **administrator** terminal to remove programs installed for all
 users.
@@ -84,7 +110,10 @@ Backups live in `%LOCALAPPDATA%\Ferrosweep\backups` (override with the
 cargo build --release
 ```
 
-The executable is `target/release/ferrosweep.exe`. To cross-compile from
+This builds `target/release/ferrosweep-gui.exe` (the app) and
+`target/release/ferrosweep.exe` (the command-line tool). To build only the
+command-line tool, without the GUI dependencies, add `--no-default-features`.
+To cross-compile from
 Linux, install MinGW (`gcc-mingw-w64-x86-64`) and run:
 
 ```bash

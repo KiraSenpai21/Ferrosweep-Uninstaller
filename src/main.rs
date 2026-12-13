@@ -1,16 +1,11 @@
-//! Ferrosweep: uninstall Windows programs and clean up what they leave behind.
-
-mod backup;
-mod cmdline;
-mod leftovers;
-mod matcher;
-mod model;
-mod platform;
+//! Ferrosweep command-line interface.
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use matcher::AppMatcher;
-use model::{Confidence, Hive, InstalledApp, Leftover, ScanLevel};
+use ferrosweep::matcher::AppMatcher;
+use ferrosweep::model::{Confidence, Hive, InstalledApp, Leftover, ScanLevel};
+use ferrosweep::ops::{find_leftovers, human_size, installed_apps};
+use ferrosweep::{backup, cmdline, leftovers, platform};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -142,21 +137,6 @@ fn truncate(s: &str, width: usize) -> String {
     }
 }
 
-fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = bytes as f64;
-    let mut i = 0;
-    while v >= 1024.0 && i < UNITS.len() - 1 {
-        v /= 1024.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{v:.1} {}", UNITS[i])
-    }
-}
-
 fn prompt(question: &str) -> Result<String> {
     print!("{question}");
     io::stdout().flush()?;
@@ -170,18 +150,6 @@ fn prompt(question: &str) -> Result<String> {
 fn confirm(question: &str) -> Result<bool> {
     let a = prompt(&format!("{question} [y/N] "))?.to_ascii_lowercase();
     Ok(a == "y" || a == "yes")
-}
-
-fn installed_apps(all: bool) -> Result<Vec<InstalledApp>> {
-    let mut apps = platform::list_apps()?;
-    if !all {
-        apps.retain(|a| !a.is_system);
-    }
-    apps.sort_by_key(|a| a.name.to_lowercase());
-    apps.dedup_by(|a, b| {
-        a.name == b.name && a.version == b.version && a.registry_key == b.registry_key
-    });
-    Ok(apps)
 }
 
 /// Find one program by registry id, exact name or part of the name.
@@ -215,17 +183,6 @@ fn resolve(query: &str) -> Result<InstalledApp> {
             bail!(msg.trim_end().to_string())
         }
     }
-}
-
-fn find_leftovers(app: &InstalledApp, level: ScanLevel) -> Vec<Leftover> {
-    let m = AppMatcher::new(app);
-    let dir = leftovers::install_dir(app, &m);
-    let roots = platform::file_scan_roots();
-    let mut found = leftovers::scan_files(&m, dir.as_deref(), &roots, &platform::protected_paths());
-    found.extend(platform::scan_registry(app, &m, dir.as_deref()));
-    let min = level.min_confidence();
-    found.retain(|l| l.confidence >= min);
-    leftovers::finalize(leftovers::dedupe(found))
 }
 
 fn print_leftovers(items: &[Leftover], selected: Option<&[bool]>) {
@@ -415,12 +372,8 @@ fn cmd_info(query: &str) -> Result<()> {
 /// Many uninstallers start a copy of themselves and exit right away, so
 /// wait a little for the program's entry to disappear.
 fn wait_until_gone(app: &InstalledApp, interactive: bool) -> Result<bool> {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline {
-        if !platform::is_still_installed(app) {
-            return Ok(true);
-        }
-        std::thread::sleep(Duration::from_millis(500));
+    if ferrosweep::ops::wait_until_gone(app, Duration::from_secs(15)) {
+        return Ok(true);
     }
     if interactive {
         prompt("If the uninstaller is still open, finish it there, then press Enter here… ")?;
@@ -565,12 +518,5 @@ mod tests {
         assert_eq!(parse_selection("6", 5), None);
         assert_eq!(parse_selection("4-2", 5), None);
         assert_eq!(parse_selection("x", 5), None);
-    }
-
-    #[test]
-    fn sizes() {
-        assert_eq!(human_size(512), "512 B");
-        assert_eq!(human_size(1536), "1.5 KB");
-        assert_eq!(human_size(5 * 1024 * 1024), "5.0 MB");
     }
 }

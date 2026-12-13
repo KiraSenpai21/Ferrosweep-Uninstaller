@@ -1,0 +1,431 @@
+//! What the GUI talks to: the real system, or a demo with sample data
+//! (`ferrosweep-gui --demo`) for trying the interface anywhere.
+
+use anyhow::{bail, Result};
+use ferrosweep::backup::{self, Entry, Manifest, Report};
+use ferrosweep::model::{Confidence, Hive, InstalledApp, Leftover, RegPath, ScanLevel, Target};
+use ferrosweep::{cmdline, ops, platform};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Result of running a program's own uninstaller.
+pub struct UninstallOutcome {
+    /// The command that was run, if the program registered one.
+    pub command: Option<String>,
+    pub exit_code: Option<i32>,
+    /// The program no longer appears in the installed list.
+    pub gone: bool,
+}
+
+pub trait Backend: Send + Sync + 'static {
+    fn list_apps(&self) -> Result<Vec<InstalledApp>>;
+    fn uninstall(&self, app: &InstalledApp, quiet: bool) -> Result<UninstallOutcome>;
+    fn is_still_installed(&self, app: &InstalledApp) -> bool;
+    fn scan(&self, app: &InstalledApp, level: ScanLevel) -> Vec<Leftover>;
+    fn remove(&self, app_name: &str, items: &[Leftover]) -> Result<Report>;
+    fn backups(&self) -> Result<Vec<Manifest>>;
+    fn restore(&self, id: &str) -> Result<Vec<String>>;
+    fn delete_backup(&self, id: &str) -> Result<()>;
+    fn is_elevated(&self) -> bool;
+    fn is_demo(&self) -> bool {
+        false
+    }
+}
+
+// ------------------------------------------------------------------ real
+
+pub struct Real;
+
+impl Backend for Real {
+    fn list_apps(&self) -> Result<Vec<InstalledApp>> {
+        ops::installed_apps(true)
+    }
+
+    fn uninstall(&self, app: &InstalledApp, quiet: bool) -> Result<UninstallOutcome> {
+        let Some(cmd) = cmdline::uninstall_command(app, quiet) else {
+            return Ok(UninstallOutcome {
+                command: None,
+                exit_code: None,
+                gone: false,
+            });
+        };
+        let exit_code = platform::run(&cmd)?;
+        let gone = ops::wait_until_gone(app, Duration::from_secs(15));
+        Ok(UninstallOutcome {
+            command: Some(format!("\"{}\" {}", cmd.program, cmd.args)),
+            exit_code,
+            gone,
+        })
+    }
+
+    fn is_still_installed(&self, app: &InstalledApp) -> bool {
+        platform::is_still_installed(app)
+    }
+
+    fn scan(&self, app: &InstalledApp, level: ScanLevel) -> Vec<Leftover> {
+        ops::find_leftovers(app, level)
+    }
+
+    fn remove(&self, app_name: &str, items: &[Leftover]) -> Result<Report> {
+        backup::remove(app_name, items)
+    }
+
+    fn backups(&self) -> Result<Vec<Manifest>> {
+        backup::list()
+    }
+
+    fn restore(&self, id: &str) -> Result<Vec<String>> {
+        backup::restore(id)
+    }
+
+    fn delete_backup(&self, id: &str) -> Result<()> {
+        backup::delete(id)
+    }
+
+    fn is_elevated(&self) -> bool {
+        platform::is_elevated()
+    }
+}
+
+// ------------------------------------------------------------------ demo
+
+pub struct Demo {
+    apps: Mutex<Vec<InstalledApp>>,
+    backups: Mutex<Vec<Manifest>>,
+}
+
+fn sample(
+    name: &str,
+    version: &str,
+    publisher: &str,
+    size_mb: u64,
+    date: &str,
+    machine: bool,
+) -> InstalledApp {
+    let folder = name.split(" (").next().unwrap_or(name);
+    let (hive, base) = if machine {
+        (
+            Hive::LocalMachine,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        )
+    } else {
+        (
+            Hive::CurrentUser,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        )
+    };
+    let id = format!("{}_is1", folder.replace(' ', ""));
+    let install = if machine {
+        format!(r"C:\Program Files\{folder}")
+    } else {
+        format!(r"C:\Users\you\AppData\Local\Programs\{folder}")
+    };
+    InstalledApp {
+        registry_key: Some(RegPath::new(hive, format!(r"{base}\{id}"))),
+        id,
+        name: name.into(),
+        version: Some(version.into()),
+        publisher: Some(publisher.into()),
+        uninstall_string: Some(format!(r#""{install}\unins000.exe""#)),
+        install_location: Some(PathBuf::from(install)),
+        quiet_uninstall_string: None,
+        install_date: Some(date.into()),
+        estimated_size_kb: Some(size_mb * 1024),
+        display_icon: None,
+        is_msi: false,
+        is_system: false,
+    }
+}
+
+impl Demo {
+    pub fn new() -> Self {
+        let mut apps = vec![
+            sample(
+                "Widgetron 2.1 (x64)",
+                "2.1.0",
+                "Acme Inc.",
+                84,
+                "20250312",
+                true,
+            ),
+            sample(
+                "PixelForge Studio",
+                "5.4.2",
+                "Lumen Labs",
+                1210,
+                "20251102",
+                true,
+            ),
+            sample(
+                "Quillpad Notes",
+                "3.0.1",
+                "Quill Software",
+                46,
+                "20240520",
+                false,
+            ),
+            sample(
+                "Harbor VPN Client",
+                "1.9.7",
+                "Harbor Networks",
+                132,
+                "20250827",
+                true,
+            ),
+            sample(
+                "TinyZip Archiver",
+                "24.05",
+                "Ostrava Tools",
+                6,
+                "20240911",
+                true,
+            ),
+            sample(
+                "Nimbus Sync",
+                "12.3.0",
+                "Nimbus Cloud Ltd",
+                310,
+                "20251201",
+                false,
+            ),
+            sample(
+                "Spectra Media Player",
+                "4.2.0",
+                "Spectra Project",
+                98,
+                "20230714",
+                true,
+            ),
+            sample(
+                "CodeLoom IDE",
+                "2026.1",
+                "Loomworks",
+                2240,
+                "20260105",
+                true,
+            ),
+            sample(
+                "Fernway Browser",
+                "131.0.2",
+                "Fernway Foundation",
+                420,
+                "20251119",
+                true,
+            ),
+            sample(
+                "Driftwood Game Launcher",
+                "8.0.3",
+                "Driftwood Entertainment",
+                760,
+                "20250630",
+                true,
+            ),
+            sample(
+                "Kestrel Mail",
+                "6.1",
+                "Kestrel Mail Team",
+                188,
+                "20240302",
+                false,
+            ),
+            sample(
+                "Orbit Screenshot Tool",
+                "1.2.0",
+                "Orbit Apps",
+                12,
+                "20251010",
+                false,
+            ),
+        ];
+        let mut rt = sample(
+            "Microsoft Visual C++ 2022 Redistributable (x64)",
+            "14.40",
+            "Microsoft Corporation",
+            25,
+            "20240101",
+            true,
+        );
+        rt.is_system = true;
+        apps.push(rt);
+        Self {
+            apps: Mutex::new(apps),
+            backups: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+fn leftover(target: Target, confidence: Confidence, reason: &str, size: Option<u64>) -> Leftover {
+    Leftover {
+        target,
+        confidence,
+        reason: reason.into(),
+        size,
+    }
+}
+
+impl Backend for Demo {
+    fn list_apps(&self) -> Result<Vec<InstalledApp>> {
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(self.apps.lock().unwrap().clone())
+    }
+
+    fn uninstall(&self, app: &InstalledApp, _quiet: bool) -> Result<UninstallOutcome> {
+        std::thread::sleep(Duration::from_millis(1500));
+        self.apps.lock().unwrap().retain(|a| a.id != app.id);
+        Ok(UninstallOutcome {
+            command: app.uninstall_string.clone(),
+            exit_code: Some(0),
+            gone: true,
+        })
+    }
+
+    fn is_still_installed(&self, app: &InstalledApp) -> bool {
+        self.apps.lock().unwrap().iter().any(|a| a.id == app.id)
+    }
+
+    fn scan(&self, app: &InstalledApp, level: ScanLevel) -> Vec<Leftover> {
+        std::thread::sleep(Duration::from_millis(900));
+        let folder = app.name.split(" (").next().unwrap_or(&app.name).to_string();
+        let publisher = app.publisher.clone().unwrap_or_default();
+        let first = folder.split(' ').next().unwrap_or(&folder).to_string();
+        let mut items = vec![
+            leftover(
+                Target::Path {
+                    path: app.install_location.clone().unwrap_or_default(),
+                    is_dir: true,
+                },
+                Confidence::High,
+                "install location",
+                Some(3_481_600),
+            ),
+            leftover(
+                Target::Path {
+                    path: PathBuf::from(format!(r"C:\Users\you\AppData\Roaming\{folder}")),
+                    is_dir: true,
+                },
+                Confidence::High,
+                "name matches the app (exact)",
+                Some(18_874_368),
+            ),
+            leftover(
+                Target::Path {
+                    path: PathBuf::from(format!(r"C:\ProgramData\{publisher}")),
+                    is_dir: true,
+                },
+                Confidence::Medium,
+                "publisher folder that only holds this app's data",
+                Some(524_288),
+            ),
+            leftover(
+                Target::Path {
+                    path: PathBuf::from(format!(r"C:\Users\you\Desktop\{folder}.lnk")),
+                    is_dir: false,
+                },
+                Confidence::High,
+                "name matches the app (exact)",
+                Some(1_412),
+            ),
+            leftover(
+                Target::RegKey(RegPath::new(
+                    Hive::CurrentUser,
+                    format!(r"SOFTWARE\{publisher}\{folder}"),
+                )),
+                Confidence::High,
+                "app key inside the publisher's key",
+                None,
+            ),
+            leftover(
+                Target::RegValue {
+                    key: RegPath::new(
+                        Hive::CurrentUser,
+                        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                    ),
+                    value: format!("{first}Tray"),
+                },
+                Confidence::High,
+                "starts the app when Windows starts",
+                None,
+            ),
+            leftover(
+                Target::Path {
+                    path: PathBuf::from(format!(r"C:\Users\you\AppData\Local\Temp\{first}")),
+                    is_dir: true,
+                },
+                Confidence::Medium,
+                "name matches the app (strong)",
+                Some(73_400_320),
+            ),
+            leftover(
+                Target::Path {
+                    path: PathBuf::from(format!(r"C:\Users\you\Documents\{first} Projects")),
+                    is_dir: true,
+                },
+                Confidence::Low,
+                "key shares a word with the app name",
+                Some(5_242_880),
+            ),
+        ];
+        let min = level.min_confidence();
+        items.retain(|l| l.confidence >= min);
+        items
+    }
+
+    fn remove(&self, app_name: &str, items: &[Leftover]) -> Result<Report> {
+        std::thread::sleep(Duration::from_millis(800));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let id = format!("{now}-demo");
+        self.backups.lock().unwrap().insert(
+            0,
+            Manifest {
+                id: id.clone(),
+                created_unix: now,
+                app_name: app_name.into(),
+                entries: items
+                    .iter()
+                    .map(|l| Entry::Path {
+                        original: PathBuf::from(l.target.to_string()),
+                        stored: PathBuf::new(),
+                    })
+                    .collect(),
+                restored: false,
+            },
+        );
+        Ok(Report {
+            backup_id: Some(id),
+            removed: items.len(),
+            failed: Vec::new(),
+        })
+    }
+
+    fn backups(&self) -> Result<Vec<Manifest>> {
+        Ok(self.backups.lock().unwrap().clone())
+    }
+
+    fn restore(&self, id: &str) -> Result<Vec<String>> {
+        let mut b = self.backups.lock().unwrap();
+        match b.iter_mut().find(|m| m.id == id) {
+            Some(m) => {
+                m.restored = true;
+                Ok(Vec::new())
+            }
+            None => bail!("no backup named {id:?}"),
+        }
+    }
+
+    fn delete_backup(&self, id: &str) -> Result<()> {
+        self.backups.lock().unwrap().retain(|m| m.id != id);
+        Ok(())
+    }
+
+    fn is_elevated(&self) -> bool {
+        true
+    }
+
+    fn is_demo(&self) -> bool {
+        true
+    }
+}
