@@ -8,6 +8,10 @@ Most uninstallers leave things behind: settings in `AppData`, caches in
 uninstaller, then scans for what is left and removes it — with a backup, so
 any removal can be undone.
 
+It also has a **Startup manager** (see and switch off what starts with
+Windows) and a **Disk** tab (see what fills your drive, and clear out
+temporary files and caches in one click).
+
 ![Ferrosweep reviewing the leftovers of an uninstalled program](docs/screenshot.png)
 
 Ferrosweep comes as a windowed app (`ferrosweep-gui.exe`) and a
@@ -31,7 +35,8 @@ command-line tool (`ferrosweep.exe`) for scripting.
   settings keys, the program's list entry, `App Paths` registrations,
   start-up (`Run`/`RunOnce`) entries, **file associations** (file types,
   "Open with" entries, extension links), **COM components and right-click
-  menu handlers**, and **Windows services**.
+  menu handlers**, **Windows services**, **scheduled tasks** and **firewall
+  rules**.
 - **Three scan levels**: `quick` (only certain matches), `standard` (default)
   and `deep` (also loose matches, unselected until you review them).
 - **Forced removal** (`force`) cleans up after programs that are already gone
@@ -43,6 +48,17 @@ command-line tool (`ferrosweep.exe`) for scripting.
   removed; shared publisher folders and keys are only removed when they hold
   nothing but this program's data; core keys such as `SOFTWARE\Microsoft` are
   never removed as a whole.
+- **Startup manager**: everything that starts with Windows — registry
+  `Run`/`RunOnce` entries, Startup folders, log-on and boot scheduled tasks
+  and third-party services. Switch entries off and on (using the same switch
+  as Task Manager's Startup tab) or remove them; entries whose program is
+  missing are flagged.
+- **Disk usage**: scan a drive to see which folders and files take the most
+  space, as a sortable list and a treemap. Move what you don't need to the
+  Recycle Bin.
+- **Quick cleaner**: temporary files, crash dumps, thumbnail and shader
+  caches, Windows Update downloads, browser caches and the Recycle Bin, with
+  sizes shown before anything is deleted.
 - **Fast**: self-contained executables with no runtime to install; folders
   are scanned in parallel and slow work never freezes the window.
 
@@ -67,6 +83,18 @@ top bar offers **Restart as administrator**.
   changing anything.
 - **Clean up a deleted program…** finds the traces of a program that is no
   longer listed, from its name, publisher and install folder.
+- **Startup** lists everything that starts with Windows. Untick an entry to
+  stop it starting (it stays installed); **Remove** deletes it after a
+  backup. "Program missing" marks entries left behind by removed programs.
+- **Disk → Disk usage**: pick a drive and click **Scan**. The list shows the
+  biggest folders and files first; the map on the right shows the same as
+  rectangles sized by space used (several levels deep, files coloured by
+  type). Click a folder in the map, or double-click it in the list, to look
+  inside; the path above takes you back. Select an item to show it in
+  Explorer or move it to the Recycle Bin.
+- **Disk → Quick cleaner** measures each kind of junk. The safe ones are
+  ticked; browser caches, Windows Update downloads and the Recycle Bin are
+  yours to tick. **Clean** deletes the ticked ones after a confirmation.
 - **Backups** lists every cleanup; **Restore** undoes one.
 
 To look around the interface without touching your system (on any OS), run
@@ -86,6 +114,11 @@ ferrosweep uninstall <APP>... [--quiet]     uninstall one or more programs,
 ferrosweep pick                             click a window to pick the program
 ferrosweep force <NAME> [--publisher P] [--path DIR]
                                             remove traces of a removed program
+ferrosweep startup [list|disable|enable|remove <NAME>]
+                                            manage what starts with Windows
+ferrosweep disk [PATH] [--depth N]          show what takes up space
+ferrosweep clean [--only IDS] [--all] [--dry-run]
+                                            delete temporary files and caches
 ferrosweep backups                          list backups
 ferrosweep restore <ID>                     undo a cleanup
 ferrosweep delete-backup <ID>               delete a backup for good
@@ -158,7 +191,12 @@ An uninstall goes through these steps:
      right-click menu, drag-and-drop and property-sheet handlers and
      approved shell extensions that load them;
    - **Windows services and drivers** that run a file from the program's
-     folder. These are stopped and removed through Windows' `sc.exe`.
+     folder. These are stopped and removed through Windows' `sc.exe`;
+   - **scheduled tasks** (the task definitions under `System32\Tasks`;
+     Windows' own are skipped) that run a program from its folder. Removed
+     with `schtasks`;
+   - **Windows Firewall rules** for programs in its folder. Removed through
+     Windows Firewall itself, so they stop applying at once.
 
    It compares what it finds against the program's name, its publisher and
    its install folder, and grades each match:
@@ -172,10 +210,13 @@ An uninstall goes through these steps:
 5. **Review.** You see everything found and choose what goes.
 6. **Backup, then removal.** Each chosen item is backed up before it is
    removed: files and folders are moved into a backup folder, registry keys
-   and values are exported to `.reg` files with Windows' `reg.exe`. The
+   are exported to `.reg` files with Windows' `reg.exe`, a single registry
+   value is saved on its own (so restoring it leaves the rest of its key
+   alone), and scheduled tasks are saved as their XML definitions. The
    backup's `manifest.json` records where everything came from, so
-   **Restore** can put it back. (A restored service is back in the registry
-   straight away; Windows starts using it again after a restart.)
+   **Restore** can put it back. (Restored services and firewall rules are
+   back in the registry straight away; Windows uses them again after a
+   restart.)
 
 Safety rules apply throughout: drive roots, Windows and profile folders and
 the scanned folders themselves are never removed; shared keys such as
@@ -186,6 +227,28 @@ key is only removed if nothing of another program is in it.
 click, reads that process's program file, and finds the installed program it
 belongs to: first by install folder (the most specific one wins), then by the
 names of the folders the file is in, then by the file's own name.
+
+**The Startup manager** reads the places Windows starts programs from. For
+registry and Startup-folder entries, switching one off writes the same flag
+Task Manager's Startup tab uses (under `Explorer\StartupApproved`), so the two
+always agree and nothing is deleted. Tasks are switched with `schtasks`,
+services with `sc config` (automatic or disabled). Removing an entry backs it
+up first, like any other removal.
+
+**Disk usage** walks the drive in parallel. It does not follow links or
+junctions, so nothing is counted twice. To keep memory low on drives with
+millions of files, each folder keeps its 100 largest files and groups the
+rest. The map uses the squarified treemap layout: every rectangle's area is
+proportional to its size, and shapes are kept close to square so they are
+easy to compare. Deleting from here goes through the Recycle Bin.
+
+**The quick cleaner** only touches places that hold disposable data. In temp
+folders it only deletes files untouched for a day, so nothing a running
+program is using goes. Files that are open are skipped, not forced, and the
+folders themselves are kept. These deletions are permanent (that is what
+frees the space), which is why everything is measured and confirmed first.
+
+![The Disk tab: a scanned drive as a list and a treemap](docs/disk.png)
 
 ## Building
 
