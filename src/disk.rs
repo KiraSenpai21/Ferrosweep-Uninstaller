@@ -318,7 +318,13 @@ mod tests {
             size: 70,
             files: 3,
             children: vec![
-                Node { name: "a".into(), kind: Kind::Folder, size: 60, files: 2, children: vec![file("x", 50), file("y", 10)] },
+                Node {
+                    name: "a".into(),
+                    kind: Kind::Folder,
+                    size: 60,
+                    files: 2,
+                    children: vec![file("x", 50), file("y", 10)],
+                },
                 file("z", 10),
             ],
         };

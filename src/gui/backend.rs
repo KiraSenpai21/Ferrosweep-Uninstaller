@@ -6,8 +6,8 @@ use ferrosweep::backup::{self, Entry, Manifest, Report};
 use ferrosweep::model::{
     Confidence, Hive, InstalledApp, Leftover, RegPath, RestorePoint, ScanLevel, Target,
 };
-use ferrosweep::{cmdline, ops, platform, startup};
-use std::path::PathBuf;
+use ferrosweep::{cleaner, cmdline, disk, ops, platform, startup};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,6 +36,12 @@ pub trait Backend: Send + Sync + 'static {
     fn list_startup(&self) -> Result<Vec<startup::Entry>>;
     fn set_startup_enabled(&self, entry: &startup::Entry, enabled: bool) -> Result<()>;
     fn remove_startup(&self, entry: &startup::Entry) -> Result<Report>;
+    /// Drives (or top folders) that can be scanned.
+    fn disk_roots(&self) -> Vec<PathBuf>;
+    fn scan_disk(&self, root: &Path, progress: &disk::Progress) -> disk::Node;
+    fn move_to_trash(&self, path: &Path) -> Result<()>;
+    fn cleaner_measure(&self) -> Vec<cleaner::Found>;
+    fn cleaner_clean(&self, ids: &[String]) -> cleaner::Cleaned;
     fn is_demo(&self) -> bool {
         false
     }
@@ -111,6 +117,46 @@ impl Backend for Real {
         platform::set_startup_enabled(entry, enabled)
     }
 
+    fn disk_roots(&self) -> Vec<PathBuf> {
+        if cfg!(windows) {
+            // Skip A: and B:, which can be slow to probe.
+            (b'C'..=b'Z')
+                .map(|l| PathBuf::from(format!("{}:\\", l as char)))
+                .filter(|p| p.exists())
+                .collect()
+        } else {
+            let mut v = vec![PathBuf::from("/")];
+            v.extend(std::env::var_os("HOME").map(PathBuf::from));
+            v
+        }
+    }
+
+    fn scan_disk(&self, root: &Path, progress: &disk::Progress) -> disk::Node {
+        disk::scan(root, progress)
+    }
+
+    fn move_to_trash(&self, path: &Path) -> Result<()> {
+        trash::delete(path).with_context(|| format!("moving {} to the Recycle Bin", path.display()))
+    }
+
+    fn cleaner_measure(&self) -> Vec<cleaner::Found> {
+        cleaner::categories().iter().map(cleaner::measure).collect()
+    }
+
+    fn cleaner_clean(&self, ids: &[String]) -> cleaner::Cleaned {
+        let mut total = cleaner::Cleaned::default();
+        for c in cleaner::categories()
+            .iter()
+            .filter(|c| ids.iter().any(|i| i == c.id))
+        {
+            let done = cleaner::clean(c);
+            total.bytes += done.bytes;
+            total.files += done.files;
+            total.skipped += done.skipped;
+        }
+        total
+    }
+
     fn remove_startup(&self, entry: &startup::Entry) -> Result<Report> {
         let item = entry
             .as_leftover()
@@ -125,6 +171,165 @@ pub struct Demo {
     apps: Mutex<Vec<InstalledApp>>,
     backups: Mutex<Vec<Manifest>>,
     startup: Mutex<Vec<startup::Entry>>,
+    /// Cleaner categories already cleaned in this demo session.
+    cleaned: Mutex<Vec<String>>,
+}
+
+/// A made-up drive for the demo: folders and files with plausible sizes.
+fn demo_tree(root: &str) -> disk::Node {
+    use disk::{Kind, Node};
+    const GB: u64 = 1 << 30;
+    const MB: u64 = 1 << 20;
+    fn file(name: &str, size: u64) -> Node {
+        Node {
+            name: name.into(),
+            kind: Kind::File,
+            size,
+            files: 1,
+            children: Vec::new(),
+        }
+    }
+    fn group(n: u64, size: u64) -> Node {
+        Node {
+            name: format!("{n} smaller files"),
+            kind: Kind::Grouped,
+            size,
+            files: n,
+            children: Vec::new(),
+        }
+    }
+    fn folder(name: &str, mut children: Vec<Node>) -> Node {
+        children.sort_by_key(|c| std::cmp::Reverse(c.size));
+        Node {
+            name: name.into(),
+            kind: Kind::Folder,
+            size: children.iter().map(|c| c.size).sum(),
+            files: children.iter().map(|c| c.files).sum(),
+            children,
+        }
+    }
+    let videos = folder(
+        "Videos",
+        vec![
+            file("holiday-2025.mp4", 7 * GB),
+            file("drone-footage.mkv", 4 * GB),
+            file("talk-recording.mov", 2 * GB + 300 * MB),
+            file("birthday.mp4", GB + 600 * MB),
+            group(214, 900 * MB),
+        ],
+    );
+    let pictures = folder(
+        "Pictures",
+        vec![
+            folder(
+                "Camera Roll",
+                vec![
+                    file("IMG_2041.raw", 48 * MB),
+                    file("IMG_2042.raw", 47 * MB),
+                    group(3120, 9 * GB),
+                ],
+            ),
+            folder("Screenshots", vec![group(820, GB + 200 * MB)]),
+            file("panorama.tif", 610 * MB),
+        ],
+    );
+    let downloads = folder(
+        "Downloads",
+        vec![
+            file("os-image.iso", 5 * GB + 400 * MB),
+            file("game-installer.exe", 3 * GB),
+            file("dataset.zip", 2 * GB + 100 * MB),
+            file("driver-pack.7z", 900 * MB),
+            file("manual.pdf", 40 * MB),
+            group(560, GB + 700 * MB),
+        ],
+    );
+    let appdata = folder(
+        "AppData",
+        vec![
+            folder(
+                "Local",
+                vec![
+                    folder("Temp", vec![group(4210, GB + 800 * MB)]),
+                    folder("Packages", vec![group(18_400, 6 * GB)]),
+                    folder(
+                        "Nimbus",
+                        vec![
+                            file("sync-cache.db", 2 * GB + 200 * MB),
+                            group(90, 300 * MB),
+                        ],
+                    ),
+                    folder("D3DSCache", vec![group(1034, 500 * MB)]),
+                ],
+            ),
+            folder(
+                "Roaming",
+                vec![
+                    folder("Code Loom", vec![group(6200, GB + 900 * MB)]),
+                    group(2400, 800 * MB),
+                ],
+            ),
+        ],
+    );
+    let user = folder(
+        "you",
+        vec![
+            videos,
+            pictures,
+            downloads,
+            appdata,
+            folder("Documents", vec![group(5300, 6 * GB)]),
+        ],
+    );
+    let games = folder(
+        "Games",
+        vec![
+            folder(
+                "Driftwood Saga",
+                vec![
+                    file("data0.pak", 18 * GB),
+                    file("data1.pak", 14 * GB),
+                    file("movies.pak", 6 * GB),
+                    group(4100, 3 * GB),
+                ],
+            ),
+            folder(
+                "Harbor Racing",
+                vec![file("tracks.pak", 11 * GB), group(2200, 4 * GB)],
+            ),
+        ],
+    );
+    let windows = folder(
+        "Windows",
+        vec![
+            folder("System32", vec![group(16_800, 6 * GB)]),
+            folder("WinSxS", vec![group(74_000, 9 * GB)]),
+            folder("SoftwareDistribution", vec![group(96, 2 * GB + 700 * MB)]),
+            folder("Installer", vec![group(410, 4 * GB)]),
+            group(9_200, 2 * GB),
+        ],
+    );
+    let program_files = folder(
+        "Program Files",
+        vec![
+            folder("CodeLoom IDE", vec![group(9_800, 2 * GB + 200 * MB)]),
+            folder("PixelForge Studio", vec![group(3_100, GB + 300 * MB)]),
+            folder("Fernway Browser", vec![group(420, 420 * MB)]),
+            group(21_000, 7 * GB),
+        ],
+    );
+    folder(
+        root,
+        vec![
+            folder("Users", vec![user]),
+            games,
+            windows,
+            program_files,
+            folder("ProgramData", vec![group(12_000, 3 * GB)]),
+            file("pagefile.sys", 12 * GB),
+            file("hiberfil.sys", 6 * GB + 400 * MB),
+        ],
+    )
 }
 
 fn demo_startup() -> Vec<startup::Entry> {
@@ -338,6 +543,7 @@ impl Demo {
             apps: Mutex::new(apps),
             backups: Mutex::new(Vec::new()),
             startup: Mutex::new(demo_startup()),
+            cleaned: Mutex::new(Vec::new()),
         }
     }
 }
@@ -447,6 +653,82 @@ impl Backend for Demo {
     fn delete_backup(&self, id: &str) -> Result<()> {
         self.backups.lock().unwrap().retain(|m| m.id != id);
         Ok(())
+    }
+
+    fn disk_roots(&self) -> Vec<PathBuf> {
+        vec![PathBuf::from(r"C:\"), PathBuf::from(r"D:\")]
+    }
+
+    fn scan_disk(&self, root: &Path, progress: &disk::Progress) -> disk::Node {
+        use std::sync::atomic::Ordering;
+        let tree = demo_tree(&root.display().to_string());
+        // Pretend to work through it, so the progress display shows.
+        let steps = 20u64;
+        for i in 1..=steps {
+            if progress.cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            progress
+                .files
+                .store(tree.files * i / steps, Ordering::Relaxed);
+            progress
+                .bytes
+                .store(tree.size * i / steps, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        tree
+    }
+
+    fn move_to_trash(&self, _path: &Path) -> Result<()> {
+        std::thread::sleep(Duration::from_millis(300));
+        Ok(())
+    }
+
+    fn cleaner_measure(&self) -> Vec<cleaner::Found> {
+        std::thread::sleep(Duration::from_millis(700));
+        let sizes: &[(&str, u64, u64)] = &[
+            ("user-temp", 1_840_000_000, 4_210),
+            ("windows-temp", 312_000_000, 380),
+            ("crash", 960_000_000, 7),
+            ("thumbnails", 148_000_000, 12),
+            ("shaders", 523_000_000, 1_034),
+            ("windows-update", 2_710_000_000, 96),
+            ("delivery-optimization", 1_120_000_000, 41),
+            ("browsers", 1_395_000_000, 22_870),
+            ("recycle-bin", 4_480_000_000, 318),
+        ];
+        let done = self.cleaned.lock().unwrap();
+        cleaner::categories()
+            .iter()
+            .map(|c| {
+                let (bytes, files) = sizes
+                    .iter()
+                    .find(|(id, _, _)| *id == c.id && !done.iter().any(|d| d == c.id))
+                    .map_or((0, 0), |&(_, b, f)| (b, f));
+                cleaner::Found {
+                    id: c.id.into(),
+                    name: c.name.into(),
+                    description: c.description.into(),
+                    default_on: c.default_on,
+                    needs_admin: c.needs_admin,
+                    bytes,
+                    files,
+                }
+            })
+            .collect()
+    }
+
+    fn cleaner_clean(&self, ids: &[String]) -> cleaner::Cleaned {
+        let before = self.cleaner_measure();
+        std::thread::sleep(Duration::from_millis(900));
+        self.cleaned.lock().unwrap().extend(ids.iter().cloned());
+        let mut c = cleaner::Cleaned::default();
+        for f in before.iter().filter(|f| ids.contains(&f.id)) {
+            c.bytes += f.bytes;
+            c.files += f.files.saturating_sub(3);
+            c.skipped += f.files.min(3);
+        }
+        c
     }
 
     fn is_elevated(&self) -> bool {

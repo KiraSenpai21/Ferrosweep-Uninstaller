@@ -8,11 +8,12 @@ use egui_extras::{Column, TableBuilder};
 use ferrosweep::backup::{Manifest, Report};
 use ferrosweep::model::{Confidence, Hive, InstalledApp, Leftover, RestorePoint, ScanLevel};
 use ferrosweep::ops::{find_app_for_exe, human_size};
-use ferrosweep::startup;
+use ferrosweep::{cleaner, disk, startup};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+use std::time::Instant;
 
 const ACCENT: Color32 = Color32::from_rgb(0xD9, 0x6C, 0x2C);
 const ERROR: Color32 = Color32::from_rgb(0xD0, 0x45, 0x45);
@@ -21,7 +22,14 @@ const ERROR: Color32 = Color32::from_rgb(0xD0, 0x45, 0x45);
 enum Page {
     Programs,
     Startup,
+    Disk,
     Backups,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiskView {
+    Usage,
+    Cleaner,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -69,6 +77,15 @@ enum Task {
     ConfirmDeleteBackup(Manifest),
     PickIntro,
     ConfirmRemoveStartup(Box<startup::Entry>),
+    ConfirmTrash {
+        path: Vec<String>,
+        full: PathBuf,
+        size: u64,
+    },
+    ConfirmClean {
+        ids: Vec<String>,
+        bytes: u64,
+    },
     Picked {
         app: Box<InstalledApp>,
         exe: PathBuf,
@@ -106,6 +123,16 @@ enum Msg {
     Startup(Result<Vec<startup::Entry>, String>),
     /// A start-up entry was changed; the text says how.
     StartupChanged(Result<String, String>),
+    DiskScanned {
+        root: PathBuf,
+        tree: disk::Node,
+    },
+    Trashed {
+        path: Vec<String>,
+        result: Result<(), String>,
+    },
+    CleanerFound(Vec<cleaner::Found>),
+    Cleaned(cleaner::Cleaned),
 }
 
 /// User actions collected while drawing, applied afterwards.
@@ -138,6 +165,17 @@ enum Action {
     ToggleStartup(Box<startup::Entry>, bool),
     AskRemoveStartup(Box<startup::Entry>),
     RemoveStartup(Box<startup::Entry>),
+    StartDiskScan,
+    CancelDiskScan,
+    DiskEnter(Vec<String>),
+    DiskSelect(String),
+    AskTrash(Vec<String>),
+    Trash(Vec<String>),
+    OpenDiskItem(PathBuf),
+    MeasureCleaner,
+    ToggleCleaner(String),
+    AskClean,
+    Clean(Vec<String>),
 }
 
 pub struct FerroApp {
@@ -168,6 +206,19 @@ pub struct FerroApp {
     startup: Vec<startup::Entry>,
     startup_error: Option<String>,
     startup_loading: bool,
+    disk_view: DiskView,
+    disk_roots: Vec<PathBuf>,
+    disk_root_pick: usize,
+    disk_tree: Option<disk::Node>,
+    disk_root: Option<PathBuf>,
+    /// Folder being shown, as child names from the scanned root.
+    disk_path: Vec<String>,
+    disk_selected: Option<String>,
+    disk_progress: Option<Arc<disk::Progress>>,
+    disk_started: Option<Instant>,
+    cleaner_found: Vec<cleaner::Found>,
+    cleaner_on: BTreeSet<String>,
+    cleaner_loading: bool,
 }
 
 fn app_key(a: &InstalledApp) -> String {
@@ -284,6 +335,18 @@ impl FerroApp {
             startup: Vec::new(),
             startup_error: None,
             startup_loading: false,
+            disk_view: DiskView::Usage,
+            disk_roots: Vec::new(),
+            disk_root_pick: 0,
+            disk_tree: None,
+            disk_root: None,
+            disk_path: Vec::new(),
+            disk_selected: None,
+            disk_progress: None,
+            disk_started: None,
+            cleaner_found: Vec::new(),
+            cleaner_on: BTreeSet::new(),
+            cleaner_loading: false,
         };
         app.refresh(ctx);
         app
@@ -313,6 +376,20 @@ impl FerroApp {
     fn refresh(&mut self, ctx: &egui::Context) {
         self.loading = true;
         self.spawn(ctx, |b, _| Msg::Apps(b.list_apps().map_err(err)));
+    }
+
+    fn measure_cleaner(&mut self, ctx: &egui::Context) {
+        self.cleaner_loading = true;
+        self.spawn(ctx, |b, _| Msg::CleanerFound(b.cleaner_measure()));
+    }
+
+    /// Full path of an item of the scanned tree.
+    fn disk_full_path(&self, path: &[String]) -> Option<PathBuf> {
+        let mut p = self.disk_root.clone()?;
+        for name in path {
+            p.push(name);
+        }
+        Some(p)
     }
 
     fn load_startup(&mut self, ctx: &egui::Context) {
@@ -560,6 +637,74 @@ impl FerroApp {
                 }
                 self.load_startup(ctx);
             }
+            Msg::DiskScanned { root, tree } => {
+                let cancelled = self
+                    .disk_progress
+                    .take()
+                    .is_some_and(|p| p.cancel.load(std::sync::atomic::Ordering::Relaxed));
+                let secs = self
+                    .disk_started
+                    .take()
+                    .map_or(0.0, |t| t.elapsed().as_secs_f32());
+                self.status = if cancelled {
+                    "Scan cancelled; showing what was counted so far.".into()
+                } else {
+                    format!(
+                        "Scanned {} in {} files ({secs:.1} s).",
+                        human_size(tree.size),
+                        tree.files
+                    )
+                };
+                self.disk_root = Some(root);
+                self.disk_tree = Some(tree);
+                self.disk_path.clear();
+                self.disk_selected = None;
+            }
+            Msg::Trashed { path, result } => match result {
+                Ok(()) => {
+                    let freed = self
+                        .disk_tree
+                        .as_mut()
+                        .and_then(|t| t.remove(&path))
+                        .unwrap_or(0);
+                    self.disk_selected = None;
+                    self.finish(
+                        "Moved to the Recycle Bin",
+                        vec![format!(
+                            "{} ({}) is in the Recycle Bin. Empty the Recycle Bin (Quick cleaner) to free the space.",
+                            path.last().map(String::as_str).unwrap_or(""),
+                            human_size(freed)
+                        )],
+                    );
+                }
+                Err(e) => self.finish("Could not move it to the Recycle Bin", vec![e]),
+            },
+            Msg::CleanerFound(found) => {
+                self.cleaner_loading = false;
+                if self.cleaner_found.is_empty() {
+                    self.cleaner_on = found
+                        .iter()
+                        .filter(|f| f.default_on)
+                        .map(|f| f.id.clone())
+                        .collect();
+                }
+                self.cleaner_found = found;
+            }
+            Msg::Cleaned(done) => {
+                let mut lines = vec![format!(
+                    "Freed {} ({} files).",
+                    human_size(done.bytes),
+                    done.files
+                )];
+                if done.skipped > 0 {
+                    lines.push(format!(
+                        "{} files were in use or protected and were left alone. Closing programs (or running Ferrosweep as administrator) lets more be cleaned.",
+                        done.skipped
+                    ));
+                }
+                self.finish("Cleanup finished", lines);
+                self.measure_cleaner(ctx);
+            }
             Msg::Picked(result) => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -752,6 +897,76 @@ impl FerroApp {
             }
             Action::OpenPick => self.task = Task::PickIntro,
             Action::LoadStartup => self.load_startup(ctx),
+            Action::StartDiskScan => {
+                let Some(root) = self.disk_roots.get(self.disk_root_pick).cloned() else {
+                    return;
+                };
+                let progress = Arc::new(disk::Progress::default());
+                self.disk_progress = Some(progress.clone());
+                self.disk_started = Some(Instant::now());
+                self.spawn(ctx, move |b, _| {
+                    let tree = b.scan_disk(&root, &progress);
+                    Msg::DiskScanned { root, tree }
+                });
+            }
+            Action::CancelDiskScan => {
+                if let Some(p) = &self.disk_progress {
+                    p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Action::DiskEnter(path) => {
+                self.disk_path = path;
+                self.disk_selected = None;
+            }
+            Action::DiskSelect(name) => self.disk_selected = Some(name),
+            Action::AskTrash(path) => {
+                let size = self
+                    .disk_tree
+                    .as_ref()
+                    .and_then(|t| t.at(&path))
+                    .map_or(0, |n| n.size);
+                if let Some(full) = self.disk_full_path(&path) {
+                    self.task = Task::ConfirmTrash { path, full, size };
+                }
+            }
+            Action::Trash(path) => {
+                let Some(full) = self.disk_full_path(&path) else {
+                    return;
+                };
+                self.task = Task::Busy {
+                    title: "Moving to the Recycle Bin".into(),
+                    detail: full.display().to_string(),
+                };
+                self.spawn(ctx, move |b, _| Msg::Trashed {
+                    result: b.move_to_trash(&full).map_err(err),
+                    path,
+                });
+            }
+            Action::OpenDiskItem(p) => open_folder(&p),
+            Action::MeasureCleaner => self.measure_cleaner(ctx),
+            Action::ToggleCleaner(id) => {
+                if !self.cleaner_on.remove(&id) {
+                    self.cleaner_on.insert(id);
+                }
+            }
+            Action::AskClean => {
+                let picked: Vec<&cleaner::Found> = self
+                    .cleaner_found
+                    .iter()
+                    .filter(|f| self.cleaner_on.contains(&f.id) && f.bytes > 0)
+                    .collect();
+                let bytes = picked.iter().map(|f| f.bytes).sum();
+                let ids = picked.iter().map(|f| f.id.clone()).collect();
+                self.task = Task::ConfirmClean { ids, bytes };
+            }
+            Action::Clean(ids) => {
+                self.notes.clear();
+                self.task = Task::Busy {
+                    title: "Cleaning".into(),
+                    detail: "Deleting temporary files and caches. Files in use are skipped.".into(),
+                };
+                self.spawn(ctx, move |b, _| Msg::Cleaned(b.cleaner_clean(&ids)));
+            }
             Action::ToggleStartup(entry, on) => {
                 self.spawn(ctx, move |b, _| {
                     let r = b.set_startup_enabled(&entry, on).map_err(err).map(|_| {
@@ -843,6 +1058,7 @@ impl FerroApp {
             for (page, label) in [
                 (Page::Programs, "Programs"),
                 (Page::Startup, "Startup"),
+                (Page::Disk, "Disk"),
                 (Page::Backups, "Backups"),
             ] {
                 if ui.selectable_label(self.page == page, RichText::new(label).size(15.0)).clicked() {
@@ -852,6 +1068,9 @@ impl FerroApp {
                     }
                     if page == Page::Startup {
                         actions.push(Action::LoadStartup);
+                    }
+                    if page == Page::Disk && self.disk_roots.is_empty() {
+                        self.disk_roots = self.backend.disk_roots();
                     }
                 }
             }
@@ -1296,6 +1515,349 @@ impl FerroApp {
             });
     }
 
+    fn disk_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(
+                    self.disk_view == DiskView::Usage,
+                    RichText::new("Disk usage").size(15.0),
+                )
+                .clicked()
+            {
+                self.disk_view = DiskView::Usage;
+            }
+            if ui
+                .selectable_label(
+                    self.disk_view == DiskView::Cleaner,
+                    RichText::new("Quick cleaner").size(15.0),
+                )
+                .clicked()
+            {
+                self.disk_view = DiskView::Cleaner;
+                if self.cleaner_found.is_empty() && !self.cleaner_loading {
+                    actions.push(Action::MeasureCleaner);
+                }
+            }
+        });
+        ui.separator();
+        match self.disk_view {
+            DiskView::Usage => self.disk_usage(ui, actions),
+            DiskView::Cleaner => self.cleaner_view(ui, actions),
+        }
+    }
+
+    fn disk_usage(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.horizontal(|ui| {
+            ui.label("Drive:");
+            let label = |p: &PathBuf| p.display().to_string();
+            let current = self
+                .disk_roots
+                .get(self.disk_root_pick)
+                .map(label)
+                .unwrap_or_default();
+            let scanning = self.disk_progress.is_some();
+            ui.add_enabled_ui(!scanning, |ui| {
+                egui::ComboBox::from_id_salt("disk_root")
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        for (i, r) in self.disk_roots.iter().enumerate() {
+                            ui.selectable_value(&mut self.disk_root_pick, i, label(r));
+                        }
+                    });
+            });
+            if let Some(p) = &self.disk_progress {
+                use std::sync::atomic::Ordering;
+                ui.spinner();
+                let secs = self.disk_started.map_or(0.0, |t| t.elapsed().as_secs_f32());
+                ui.label(format!(
+                    "{} files, {} so far ({secs:.0} s)",
+                    p.files.load(Ordering::Relaxed),
+                    human_size(p.bytes.load(Ordering::Relaxed))
+                ));
+                if ui.button("Cancel").clicked() {
+                    actions.push(Action::CancelDiskScan);
+                }
+            } else if primary_button(ui, "Scan").clicked() {
+                actions.push(Action::StartDiskScan);
+            }
+        });
+        ui.add_space(4.0);
+        let Some(tree) = &self.disk_tree else {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("Pick a drive and click Scan to see what takes up space.")
+                        .size(15.0)
+                        .weak(),
+                );
+                ui.label(
+                    RichText::new(
+                        "Large folders and files show up first; click a folder to look inside.",
+                    )
+                    .weak(),
+                );
+            });
+            return;
+        };
+        // Breadcrumb.
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!self.disk_path.is_empty(), egui::Button::new("Up"))
+                .clicked()
+            {
+                let mut up = self.disk_path.clone();
+                up.pop();
+                actions.push(Action::DiskEnter(up));
+            }
+            if ui.link(tree.name.as_str()).clicked() {
+                actions.push(Action::DiskEnter(Vec::new()));
+            }
+            for i in 0..self.disk_path.len() {
+                ui.label("›");
+                if ui.link(self.disk_path[i].as_str()).clicked() {
+                    actions.push(Action::DiskEnter(self.disk_path[..=i].to_vec()));
+                }
+            }
+        });
+        let Some(node) = tree.at(&self.disk_path) else {
+            return;
+        };
+        ui.label(
+            RichText::new(format!("{} in {} files", human_size(node.size), node.files)).weak(),
+        );
+        let total_w = ui.available_width();
+        let height = ui.available_height() - 40.0;
+        let list_w = (total_w * 0.46).max(320.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(list_w, height),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_min_size(egui::vec2(list_w, height));
+                    ui.set_max_width(list_w);
+                    self.disk_list(ui, node, actions);
+                },
+            );
+            ui.add_space(6.0);
+            let map_w = ui.available_width();
+            self.treemap(ui, node, egui::vec2(map_w, height), actions);
+        });
+        // Actions for the selected item.
+        ui.horizontal(|ui| {
+            let selected = self.disk_selected.as_ref().and_then(|n| node.children.iter().find(|c| &c.name == n));
+            match selected {
+                Some(item) if matches!(item.kind, disk::Kind::File | disk::Kind::Folder) => {
+                    let mut path = self.disk_path.clone();
+                    path.push(item.name.clone());
+                    ui.label(RichText::new(format!("{}  ({})", item.name, human_size(item.size))).strong());
+                    if ui.button("Show in Explorer").clicked() {
+                        let full = self.disk_full_path(&path);
+                        let target = if item.kind == disk::Kind::Folder { full } else { full.and_then(|f| f.parent().map(PathBuf::from)) };
+                        if let Some(t) = target {
+                            actions.push(Action::OpenDiskItem(t));
+                        }
+                    }
+                    if ui.button("Move to Recycle Bin…").clicked() {
+                        actions.push(Action::AskTrash(path));
+                    }
+                }
+                _ => {
+                    ui.label(RichText::new("Select a file or folder to open or delete it. Double-click a folder (or click it in the map) to look inside.").weak());
+                }
+            }
+        });
+    }
+
+    fn disk_list(&self, ui: &mut egui::Ui, node: &disk::Node, actions: &mut Vec<Action>) {
+        let total = node.size.max(1);
+        TableBuilder::new(ui)
+            .id_salt("disk_list")
+            .striped(true)
+            .sense(Sense::click())
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::remainder().at_least(140.0).clip(true))
+            .column(Column::exact(78.0))
+            .column(Column::exact(96.0))
+            .column(Column::exact(62.0))
+            .header(22.0, |mut row| {
+                for h in ["Name", "Size", "Share", "Files"] {
+                    row.col(|ui| {
+                        ui.label(RichText::new(h).strong());
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(22.0, node.children.len(), |mut row| {
+                    let c = &node.children[row.index()];
+                    row.set_selected(self.disk_selected.as_deref() == Some(c.name.as_str()));
+                    row.col(|ui| {
+                        let (dot, _) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 10.0), Sense::hover());
+                        ui.painter().rect_filled(dot, 2.0, node_color(c, 0));
+                        let text = match c.kind {
+                            disk::Kind::Unreadable => {
+                                RichText::new(format!("{} (no access)", c.name)).weak()
+                            }
+                            disk::Kind::Grouped => RichText::new(c.name.as_str()).italics(),
+                            _ => RichText::new(c.name.as_str()),
+                        };
+                        ui.add(egui::Label::new(text).truncate().selectable(false));
+                    });
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(human_size(c.size)).selectable(false));
+                    });
+                    row.col(|ui| {
+                        let (bar, _) =
+                            ui.allocate_exact_size(egui::vec2(88.0, 10.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(bar, 2.0, ui.visuals().faint_bg_color);
+                        let mut fill = bar;
+                        fill.set_width(bar.width() * (c.size as f32 / total as f32));
+                        ui.painter().rect_filled(fill, 2.0, ACCENT);
+                    });
+                    row.col(|ui| {
+                        ui.add(egui::Label::new(c.files.to_string()).selectable(false));
+                    });
+                    let resp = row.response();
+                    if resp.double_clicked() && c.kind == disk::Kind::Folder {
+                        let mut p = self.disk_path.clone();
+                        p.push(c.name.clone());
+                        actions.push(Action::DiskEnter(p));
+                    } else if resp.clicked() {
+                        actions.push(Action::DiskSelect(c.name.clone()));
+                    }
+                });
+            });
+    }
+
+    /// The folder as nested rectangles (area = size), several levels deep
+    /// while there is room.
+    fn treemap(
+        &self,
+        ui: &mut egui::Ui,
+        node: &disk::Node,
+        size: egui::Vec2,
+        actions: &mut Vec<Action>,
+    ) {
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+        let mut hovered: Vec<&disk::Node> = Vec::new();
+        draw_treemap(&painter, node, rect, 0, resp.hover_pos(), &mut hovered);
+        let Some(top) = hovered.first() else { return };
+        let names: Vec<&str> = hovered.iter().map(|n| n.name.as_str()).collect();
+        let last = hovered.last().unwrap_or(top);
+        resp.clone().on_hover_text_at_pointer(format!(
+            "{}\n{} · {} files",
+            names.join(" › "),
+            human_size(last.size),
+            last.files
+        ));
+        if resp.clicked() {
+            if top.kind == disk::Kind::Folder {
+                let mut p = self.disk_path.clone();
+                p.push(top.name.clone());
+                actions.push(Action::DiskEnter(p));
+            } else {
+                actions.push(Action::DiskSelect(top.name.clone()));
+            }
+        }
+    }
+
+    fn cleaner_view(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.label("Temporary files, caches and other junk that Windows and programs recreate when needed. Files in use are skipped. Cleaned files are deleted for good.");
+        ui.add_space(4.0);
+        let selected: u64 = self
+            .cleaner_found
+            .iter()
+            .filter(|f| self.cleaner_on.contains(&f.id))
+            .map(|f| f.bytes)
+            .sum();
+        ui.horizontal(|ui| {
+            if ui.button("Scan again").clicked() {
+                actions.push(Action::MeasureCleaner);
+            }
+            if self.cleaner_loading {
+                ui.spinner();
+                ui.label("Measuring…");
+            }
+            if ui
+                .add_enabled(
+                    selected > 0 && !self.cleaner_loading,
+                    egui::Button::new(
+                        RichText::new(format!("Clean {}", human_size(selected)))
+                            .color(Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(ACCENT),
+                )
+                .clicked()
+            {
+                actions.push(Action::AskClean);
+            }
+        });
+        ui.add_space(6.0);
+        let elevated = self.elevated;
+        TableBuilder::new(ui)
+            .id_salt("cleaner")
+            .striped(true)
+            .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::exact(28.0))
+            .column(Column::remainder().at_least(300.0).clip(true))
+            .column(Column::exact(90.0))
+            .column(Column::exact(80.0))
+            .header(22.0, |mut row| {
+                for h in ["", "What", "Size", "Files"] {
+                    row.col(|ui| {
+                        ui.label(RichText::new(h).strong());
+                    });
+                }
+            })
+            .body(|mut body| {
+                for f in &self.cleaner_found {
+                    body.row(44.0, |mut row| {
+                        row.col(|ui| {
+                            let mut on = self.cleaner_on.contains(&f.id);
+                            if ui.add(egui::Checkbox::without_text(&mut on)).changed() {
+                                actions.push(Action::ToggleCleaner(f.id.clone()));
+                            }
+                        });
+                        row.col(|ui| {
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(f.name.as_str()).strong());
+                                    if f.needs_admin && !elevated {
+                                        ui.label(
+                                            RichText::new("partly needs administrator")
+                                                .small()
+                                                .color(confidence_color(Confidence::Medium)),
+                                        );
+                                    }
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(f.description.as_str()).small().weak(),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
+                        row.col(|ui| {
+                            let size = RichText::new(human_size(f.bytes));
+                            ui.label(if f.bytes == 0 {
+                                size.weak()
+                            } else {
+                                size.strong()
+                            });
+                        });
+                        row.col(|ui| {
+                            ui.label(f.files.to_string());
+                        });
+                    });
+                }
+            });
+    }
+
     fn backups_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.label("Everything Ferrosweep removes is backed up first. Restore a cleanup to put its files and registry entries back.");
         ui.add_space(6.0);
@@ -1375,6 +1937,8 @@ impl FerroApp {
                 | Task::PickIntro
                 | Task::Picked { .. }
                 | Task::ConfirmRemoveStartup(_)
+                | Task::ConfirmTrash { .. }
+                | Task::ConfirmClean { .. }
         );
         let response = egui::Modal::new(egui::Id::unique("task")).show(ctx, |ui| match &mut self.task {
             Task::None => {}
@@ -1633,6 +2197,41 @@ impl FerroApp {
                     }
                 });
             }
+            Task::ConfirmTrash { path, full, size } => {
+                ui.set_width(480.0);
+                ui.heading("Move to the Recycle Bin?");
+                ui.add_space(6.0);
+                ui.label(RichText::new(full.display().to_string()).strong());
+                ui.label(format!("{} will go to the Recycle Bin, where you can still get it back.", human_size(*size)));
+                ui.label("Only delete things you recognise: programs should be removed with Uninstall instead.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "Move to Recycle Bin").clicked() {
+                        actions.push(Action::Trash(path.clone()));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        actions.push(Action::CloseTask);
+                    }
+                });
+            }
+            Task::ConfirmClean { ids, bytes } => {
+                ui.set_width(460.0);
+                ui.heading(format!("Free {}?", human_size(*bytes)));
+                ui.add_space(6.0);
+                ui.label("The selected temporary files and caches are deleted for good. Windows and programs recreate what they need.");
+                if ids.iter().any(|i| i == "recycle-bin") {
+                    ui.colored_label(ERROR, "The Recycle Bin is included: files in it cannot be brought back afterwards.");
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "Clean").clicked() {
+                        actions.push(Action::Clean(ids.clone()));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        actions.push(Action::CloseTask);
+                    }
+                });
+            }
             Task::PickIntro => {
                 ui.set_width(460.0);
                 ui.heading("Pick a program by its window");
@@ -1690,6 +2289,118 @@ impl FerroApp {
     }
 }
 
+/// Draw `node`'s children into `area`, recursing into folders while they
+/// are big enough. `hovered` collects the chain of items under the pointer.
+fn draw_treemap<'a>(
+    painter: &egui::Painter,
+    node: &'a disk::Node,
+    area: egui::Rect,
+    depth: u8,
+    pointer: Option<egui::Pos2>,
+    hovered: &mut Vec<&'a disk::Node>,
+) {
+    let sizes: Vec<u64> = node.children.iter().map(|c| c.size).collect();
+    let layout = disk::Rect {
+        x: area.min.x,
+        y: area.min.y,
+        w: area.width(),
+        h: area.height(),
+    };
+    let text = Color32::from_gray(245);
+    for (child, r) in node.children.iter().zip(disk::squarify(&sizes, layout)) {
+        let r = egui::Rect::from_min_size(egui::pos2(r.x, r.y), egui::vec2(r.w, r.h))
+            .shrink(if depth == 0 { 1.0 } else { 0.5 });
+        if r.width() < 1.0 || r.height() < 1.0 {
+            continue;
+        }
+        painter.rect_filled(r, 2.0, node_color(child, depth));
+        if depth > 0 {
+            painter.rect_stroke(
+                r,
+                1.0,
+                egui::Stroke::new(1.0, Color32::from_black_alpha(80)),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let under = pointer.is_some_and(|p| r.contains(p));
+        if under {
+            hovered.push(child);
+        }
+        let titled = r.width() > 50.0 && r.height() > 16.0;
+        if titled {
+            let label = if depth == 0 {
+                format!("{}  {}", child.name, human_size(child.size))
+            } else {
+                child.name.clone()
+            };
+            let font = egui::FontId::proportional(if depth == 0 { 12.0 } else { 11.0 });
+            painter.with_clip_rect(r).text(
+                r.min + egui::vec2(4.0, 2.0),
+                egui::Align2::LEFT_TOP,
+                label,
+                font,
+                text,
+            );
+        }
+        let room = r.width() > 40.0 && r.height() > 36.0;
+        if child.kind == disk::Kind::Folder && !child.children.is_empty() && depth < 2 && room {
+            let top = if titled { 16.0 } else { 2.0 };
+            let body = egui::Rect::from_min_max(
+                r.min + egui::vec2(2.0, top),
+                r.max - egui::vec2(2.0, 2.0),
+            );
+            draw_treemap(
+                painter,
+                child,
+                body,
+                depth + 1,
+                if under { pointer } else { None },
+                hovered,
+            );
+        }
+        if under && depth == 0 {
+            painter.rect_stroke(
+                r,
+                2.0,
+                egui::Stroke::new(2.0, Color32::WHITE),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+}
+
+/// Treemap colours: folders in muted blues, files by type, so big videos,
+/// disk images or games stand out.
+fn node_color(n: &disk::Node, depth: u8) -> Color32 {
+    let base = match n.kind {
+        disk::Kind::Folder => Color32::from_rgb(0x4A, 0x5D, 0x7A),
+        disk::Kind::Grouped => Color32::from_rgb(0x5B, 0x60, 0x68),
+        disk::Kind::Unreadable => Color32::from_rgb(0x44, 0x44, 0x48),
+        disk::Kind::File => match n.extension().as_deref() {
+            Some("mp4" | "mkv" | "mov" | "avi" | "wmv" | "webm") => {
+                Color32::from_rgb(0x8E, 0x5B, 0xB8)
+            }
+            Some(
+                "jpg" | "jpeg" | "png" | "gif" | "bmp" | "tif" | "tiff" | "raw" | "heic" | "webp",
+            ) => Color32::from_rgb(0x3F, 0x9A, 0x6A),
+            Some("mp3" | "flac" | "wav" | "ogg" | "m4a" | "aac") => {
+                Color32::from_rgb(0x2F, 0x9C, 0xA8)
+            }
+            Some("zip" | "7z" | "rar" | "iso" | "cab" | "msi" | "gz" | "tar" | "pak") => {
+                Color32::from_rgb(0xD9, 0x8A, 0x2C)
+            }
+            Some("exe" | "dll" | "sys") => Color32::from_rgb(0xC0, 0x4F, 0x45),
+            Some("pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt") => {
+                Color32::from_rgb(0x3B, 0x7D, 0xC4)
+            }
+            Some("db" | "sqlite" | "log" | "tmp" | "dat") => Color32::from_rgb(0x9A, 0x8C, 0x3A),
+            _ => Color32::from_rgb(0x6E, 0x74, 0x7E),
+        },
+    };
+    // Deeper levels a little lighter, so nesting is visible.
+    base.lerp_to_gamma(Color32::WHITE, 0.10 * f32::from(depth))
+}
+
 fn open_folder(path: &std::path::Path) {
     let opener = if cfg!(windows) {
         "explorer"
@@ -1706,6 +2417,9 @@ impl eframe::App for FerroApp {
             self.handle(&ctx, msg);
         }
         let mut actions = Vec::new();
+        if self.disk_progress.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
 
         egui::Panel::top("top").show(ui, |ui| self.top_bar(ui, &mut actions));
         egui::Panel::bottom("status").show(ui, |ui| {
@@ -1730,6 +2444,7 @@ impl eframe::App for FerroApp {
         egui::CentralPanel::default_margins().show(ui, |ui| match self.page {
             Page::Programs => self.programs_page(ui, &mut actions),
             Page::Startup => self.startup_page(ui, &mut actions),
+            Page::Disk => self.disk_page(ui, &mut actions),
             Page::Backups => self.backups_page(ui, &mut actions),
         });
         self.dialog(&ctx, &mut actions);

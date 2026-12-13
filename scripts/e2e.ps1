@@ -151,4 +151,18 @@ Check ((Get-ItemProperty $runKey -Name FerrosweepStartupTest -ErrorAction Silent
 Remove-ItemProperty $runKey -Name FerrosweepStartupTest
 Remove-ItemProperty $approved -Name FerrosweepStartupTest -ErrorAction SilentlyContinue
 
+# --- disk usage and quick cleaner
+$diskOut = & $Exe disk $PSScriptRoot --depth 1 | Out-String
+Check ($LASTEXITCODE -eq 0 -and $diskOut -match 'e2e.ps1') 'disk usage scan lists files'
+$old = Join-Path $env:TEMP 'ferrosweep-e2e-old.tmp'
+$new = Join-Path $env:TEMP 'ferrosweep-e2e-new.tmp'
+Set-Content $old 'old'; Set-Content $new 'new'
+(Get-Item $old).LastWriteTime = (Get-Date).AddDays(-3)
+& $Exe clean --dry-run | Out-Null
+Check ($LASTEXITCODE -eq 0 -and (Test-Path $old)) 'cleaner dry run changes nothing'
+& $Exe clean --only user-temp --yes | Out-Null
+Check (-not (Test-Path $old)) 'cleaner removed an old temporary file'
+Check (Test-Path $new) 'cleaner kept a fresh temporary file'
+Remove-Item $new
+
 Write-Host 'All end-to-end checks passed.'
