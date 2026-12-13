@@ -122,6 +122,14 @@ impl fmt::Display for Confidence {
     }
 }
 
+/// What happened when asked for a System Restore point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestorePoint {
+    Created,
+    /// Windows declined, usually because one was made in the last 24 hours.
+    Skipped(String),
+}
+
 /// How aggressive the leftover scan is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum ScanLevel {
@@ -180,4 +188,7 @@ pub struct Leftover {
     pub reason: String,
     /// Size on disk in bytes, for files and folders.
     pub size: Option<u64>,
+    /// The program it belongs to, when several are cleaned up together.
+    #[serde(default)]
+    pub owner: Option<String>,
 }

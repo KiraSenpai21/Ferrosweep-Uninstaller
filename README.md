@@ -17,8 +17,15 @@ command-line tool (`ferrosweep.exe`) for scripting.
 
 - **Lists installed programs** from every place Windows records them
   (machine-wide and per-user, 64- and 32-bit).
-- **Runs the program's own uninstaller**, silently with `--quiet` where the
-  program supports it. MSI "modify" commands are turned into real uninstalls.
+- **Runs the program's own uninstaller**, silently where the program
+  supports it. MSI "modify" commands are turned into real uninstalls.
+- **Creates a System Restore point first** (on by default), so Windows can be
+  rolled back if a program's uninstaller breaks something.
+- **Batch uninstall**: tick several programs (or name several on the command
+  line); their uninstallers run one after another and all their leftovers are
+  reviewed in one list.
+- **Pick a window**: click any window of a program to find it in the list,
+  handy when you don't know a program's installed name.
 - **Finds leftovers** in Program Files, AppData (Roaming, Local, LocalLow),
   ProgramData, the Start menu, desktops and temp folders, and in the registry:
   settings keys, the program's list entry, `App Paths` registrations and
@@ -47,6 +54,11 @@ top bar offers **Restart as administrator**.
   by clicking a column header, and select a program to see its details.
 - **Uninstall** (or double-click a program) runs its uninstaller, then shows
   the leftovers it found. Tick what to remove and click **Remove**.
+- **Several at once**: tick the boxes beside several programs, then click
+  **Uninstall N ticked**.
+- **Pick a window…** finds a program by clicking one of its windows:
+  Ferrosweep minimizes, you click the program's window, and Ferrosweep comes
+  back with that program selected. Esc cancels.
 - **Forced uninstall** skips the program's own uninstaller: use it when the
   uninstaller is broken or missing.
 - **Scan leftovers only** previews what a program has spread around, without
@@ -67,7 +79,9 @@ users.
 ferrosweep list [FILTER] [--all] [--json]   list installed programs
 ferrosweep info <APP>                       details and the uninstall command
 ferrosweep scan <APP> [--level deep]        show leftovers, change nothing
-ferrosweep uninstall <APP> [--quiet]        uninstall, then clean up leftovers
+ferrosweep uninstall <APP>... [--quiet]     uninstall one or more programs,
+                                            then clean up their leftovers
+ferrosweep pick                             click a window to pick the program
 ferrosweep force <NAME> [--publisher P] [--path DIR]
                                             remove traces of a removed program
 ferrosweep backups                          list backups
@@ -76,33 +90,86 @@ ferrosweep delete-backup <ID>               delete a backup for good
 ```
 
 `<APP>` is the program's name, part of it, or its registry id (shown by
-`info`). `uninstall` and `force` also take `--level quick|standard|deep`,
-`--dry-run` (show what would be removed) and `--yes` (no questions; removes
-high- and medium-confidence items only).
+`info`). `uninstall`, `pick` and `force` also take
+`--level quick|standard|deep`, `--dry-run` (show what would be removed) and
+`--yes` (no questions; removes high- and medium-confidence items only).
+`uninstall` and `pick` create a System Restore point unless you pass
+`--no-restore-point`.
 
-Example (output shortened):
+Illustrative example, with a made-up program (output shortened):
 
 ```text
-> ferrosweep uninstall "7-Zip"
-7-Zip 23.01 (x64) 23.01
-by Igor Pavlov
-Uninstall 7-Zip 23.01 (x64)? [y/N] y
-Running the program's uninstaller: "C:\Program Files\7-Zip\Uninstall.exe"
+> ferrosweep uninstall widgetron
+Widgetron 2.1 (x64) 2.1.0 by Acme Inc.
+Uninstall Widgetron 2.1 (x64)? [y/N] y
+Creating a System Restore point (this can take a minute)…
+Restore point created.
+Running the uninstaller of Widgetron 2.1 (x64): "C:\Program Files\Widgetron\unins000.exe"
 Uninstaller finished (exit code 0).
 Scanning for leftovers (Standard scan)…
-Found 2 leftover item(s):
+Found 3 leftover item(s):
 
-[x]   1. high   folder       12.0 KB  C:\Program Files\7-Zip
-            install location
-[x]   2. high   reg key               HKCU\SOFTWARE\7-Zip
-            settings key named after the app
+[x]   1. high   folder       18.0 MB  C:\Users\you\AppData\Roaming\Widgetron
+            name matches the app (exact)
+[x]   2. high   reg key               HKCU\SOFTWARE\Acme Inc.\Widgetron
+            app key inside the publisher's key
+[x]   3. high   reg value             HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Run  [value: WidgetronTray]
+            starts the app when Windows starts
 ...
-Removed 2 item(s).
-A backup was kept. To undo: ferrosweep restore 1765630000-7-zip-23-01-x64
+Removed 3 item(s).
+A backup was kept. To undo: ferrosweep restore 1765630000-widgetron-2-1-x64
 ```
 
 Backups live in `%LOCALAPPDATA%\Ferrosweep\backups` (override with the
 `FERROSWEEP_BACKUP_DIR` environment variable).
+
+## How it works
+
+An uninstall goes through these steps:
+
+1. **Finding programs.** Windows keeps a list of installed programs in the
+   registry, under `...\CurrentVersion\Uninstall` (per machine and per user,
+   for 64- and 32-bit programs). Each entry holds the program's name,
+   publisher, install folder and uninstall command. Ferrosweep reads all four
+   places. System components and updates are hidden unless you ask for them.
+2. **Restore point.** Before any uninstaller runs, Ferrosweep asks Windows for
+   a System Restore point (the same mechanism Windows Update uses). This needs
+   administrator rights and System Protection turned on. Windows makes at most
+   one every 24 hours by default; if one was made recently, it keeps that one.
+3. **The program's own uninstaller.** Ferrosweep runs the uninstall command
+   the program registered and waits. Many uninstallers start a copy of
+   themselves and exit straight away, so Ferrosweep also waits for the
+   program to disappear from the list. If it is still listed (for example,
+   you cancelled the uninstaller), its leftovers are left alone unless you
+   say otherwise.
+4. **Leftover scan.** Ferrosweep looks in the places programs usually leave
+   things: Program Files, AppData (Roaming, Local, LocalLow), ProgramData, the
+   Start menu, desktops, temp folders, and in the registry under `SOFTWARE`
+   (both 64- and 32-bit views), start-up entries and executable registrations.
+   It compares what it finds against the program's name, its publisher and
+   its install folder, and grades each match:
+   - **high**: the install folder itself, or something named exactly after
+     the program, or a start-up entry that runs a file from its folder;
+   - **medium**: a publisher folder that holds nothing but this program, temp
+     folders, and close name matches;
+   - **low**: something that only shares one distinctive word with the
+     program's name. These start unticked.
+5. **Review.** You see everything found and choose what goes.
+6. **Backup, then removal.** Each chosen item is backed up before it is
+   removed: files and folders are moved into a backup folder, registry keys
+   and values are exported to `.reg` files with Windows' `reg.exe`. The
+   backup's `manifest.json` records where everything came from, so
+   **Restore** can put it back.
+
+Safety rules apply throughout: drive roots, Windows and profile folders and
+the scanned folders themselves are never removed; shared keys such as
+`SOFTWARE\Microsoft` are never removed as a whole; and a publisher's folder or
+key is only removed if nothing of another program is in it.
+
+**Pick a window** asks Windows which process owns the window under your
+click, reads that process's program file, and finds the installed program it
+belongs to: first by install folder (the most specific one wins), then by the
+names of the folders the file is in, then by the file's own name.
 
 ## Building
 
@@ -121,8 +188,10 @@ rustup target add x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-Tests run on any OS (`cargo test`); CI also runs an end-to-end
+Tests run on any OS (`cargo test`); CI also runs an end-to-end batch
 uninstall-and-restore test on Windows (`scripts/e2e.ps1`).
+
+The icon is drawn by `scripts/make_icon.py` (needs Pillow).
 
 ## Name and trademarks
 

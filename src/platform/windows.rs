@@ -3,7 +3,7 @@
 use crate::cmdline::{self, Command};
 use crate::leftovers::{path_within, ScanRoot};
 use crate::matcher::{AppMatcher, MatchStrength};
-use crate::model::{Confidence, Hive, InstalledApp, Leftover, RegPath, Target};
+use crate::model::{Confidence, Hive, InstalledApp, Leftover, RegPath, RestorePoint, Target};
 use anyhow::{bail, Context, Result};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -206,6 +206,7 @@ fn key_leftover(key: RegPath, confidence: Confidence, reason: &str) -> Leftover 
         confidence,
         reason: reason.into(),
         size: None,
+        owner: None,
     }
 }
 
@@ -352,6 +353,7 @@ fn scan_autostart(m: &AppMatcher, install_dir: Option<&Path>, out: &mut Vec<Left
                     confidence,
                     reason: "starts the app when Windows starts".into(),
                     size: None,
+                    owner: None,
                 });
             }
         }
@@ -444,4 +446,132 @@ pub fn delete_registry_value(key: &RegPath, value: &str) -> Result<()> {
         .with_context(|| format!("opening {key} for writing"))?;
     k.delete_value(value)
         .with_context(|| format!("deleting value {value} of {key}"))
+}
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Ask Windows for a System Restore point, as Windows' own tools do before
+/// changing installed software. Needs administrator rights and System
+/// Protection turned on for the system drive.
+pub fn create_restore_point(description: &str) -> Result<RestorePoint> {
+    // Restore point descriptions are limited to 64 characters.
+    let desc: String = description
+        .chars()
+        .take(60)
+        .collect::<String>()
+        .replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         Checkpoint-Computer -Description '{desc}' -RestorePointType APPLICATION_UNINSTALL \
+         -WarningVariable w -WarningAction SilentlyContinue; \
+         if ($w) {{ 'SKIPPED: ' + $w[0] }} else {{ 'CREATED' }}"
+    );
+    // Checkpoint-Computer exists in Windows PowerShell (powershell.exe), not in PowerShell 7.
+    let out = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("starting PowerShell")?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let reason = stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("unknown error");
+        bail!("Windows could not create a restore point: {reason}");
+    }
+    match stdout.lines().map(str::trim).find(|l| !l.is_empty()) {
+        Some(l) if l.starts_with("SKIPPED: ") => {
+            Ok(RestorePoint::Skipped(l["SKIPPED: ".len()..].to_string()))
+        }
+        _ => Ok(RestorePoint::Created),
+    }
+}
+
+fn process_image(pid: u32) -> Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: plain Win32 calls; the handle is closed before returning and
+    // the buffer length is passed in and out as the API requires.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            bail!("cannot look at process {pid}; restarting Ferrosweep as administrator may help");
+        }
+        let mut buf = vec![0u16; 32_768];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        if ok == 0 {
+            bail!("cannot find the program file of process {pid}");
+        }
+        Ok(PathBuf::from(std::ffi::OsString::from_wide(
+            &buf[..len as usize],
+        )))
+    }
+}
+
+/// Wait for the user to click a window anywhere on screen and return the
+/// program file of the process that owns it. `None` if Esc is pressed or
+/// nothing is clicked within `timeout`. Clicks on Ferrosweep's own windows
+/// are ignored.
+pub fn pick_window_program(timeout: std::time::Duration) -> Result<Option<PathBuf>> {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetCursorPos, GetWindowThreadProcessId, WindowFromPoint, GA_ROOT,
+    };
+    // SAFETY: GetAsyncKeyState only reads key state.
+    let is_down = |vk: u16| unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000 != 0;
+    let start = Instant::now();
+    // Let go of the click that started picking first.
+    while is_down(VK_LBUTTON) {
+        if start.elapsed() > timeout {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let own_pid = std::process::id();
+    loop {
+        if is_down(VK_ESCAPE) || start.elapsed() > timeout {
+            return Ok(None);
+        }
+        if is_down(VK_LBUTTON) {
+            let mut pid = 0u32;
+            // SAFETY: out-pointers to valid locals; the window handle is
+            // only passed back to Win32.
+            unsafe {
+                let mut pt = POINT { x: 0, y: 0 };
+                if GetCursorPos(&mut pt) != 0 {
+                    let hwnd = WindowFromPoint(pt);
+                    if !hwnd.is_null() {
+                        GetWindowThreadProcessId(GetAncestor(hwnd, GA_ROOT), &mut pid);
+                    }
+                }
+            }
+            if pid != 0 && pid != own_pid {
+                return process_image(pid).map(Some);
+            }
+            while is_down(VK_LBUTTON) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
 }

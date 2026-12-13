@@ -3,7 +3,7 @@
 use crate::cmdline::Command;
 use crate::leftovers::ScanRoot;
 use crate::matcher::AppMatcher;
-use crate::model::{InstalledApp, Leftover, RegPath};
+use crate::model::{InstalledApp, Leftover, RegPath, RestorePoint};
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
 
@@ -57,5 +57,13 @@ pub fn delete_registry_value(_key: &RegPath, _value: &str) -> Result<()> {
 }
 
 pub fn import_registry(_file: &Path) -> Result<()> {
+    bail!(UNSUPPORTED)
+}
+
+pub fn create_restore_point(_description: &str) -> Result<RestorePoint> {
+    bail!("System Restore is a Windows feature")
+}
+
+pub fn pick_window_program(_timeout: std::time::Duration) -> Result<Option<PathBuf>> {
     bail!(UNSUPPORTED)
 }

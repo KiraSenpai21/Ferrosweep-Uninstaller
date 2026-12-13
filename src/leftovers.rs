@@ -106,6 +106,7 @@ fn path_leftover(path: PathBuf, is_dir: bool, confidence: Confidence, reason: St
         confidence,
         reason,
         size: None,
+        owner: None,
     }
 }
 

@@ -3,7 +3,9 @@
 
 use anyhow::{bail, Result};
 use ferrosweep::backup::{self, Entry, Manifest, Report};
-use ferrosweep::model::{Confidence, Hive, InstalledApp, Leftover, RegPath, ScanLevel, Target};
+use ferrosweep::model::{
+    Confidence, Hive, InstalledApp, Leftover, RegPath, RestorePoint, ScanLevel, Target,
+};
 use ferrosweep::{cmdline, ops, platform};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -22,7 +24,10 @@ pub trait Backend: Send + Sync + 'static {
     fn list_apps(&self) -> Result<Vec<InstalledApp>>;
     fn uninstall(&self, app: &InstalledApp, quiet: bool) -> Result<UninstallOutcome>;
     fn is_still_installed(&self, app: &InstalledApp) -> bool;
-    fn scan(&self, app: &InstalledApp, level: ScanLevel) -> Vec<Leftover>;
+    fn scan(&self, apps: &[InstalledApp], level: ScanLevel) -> Vec<Leftover>;
+    fn create_restore_point(&self, description: &str) -> Result<RestorePoint>;
+    /// Wait for a click on any window; return the program file behind it.
+    fn pick_window(&self) -> Result<Option<PathBuf>>;
     fn remove(&self, app_name: &str, items: &[Leftover]) -> Result<Report>;
     fn backups(&self) -> Result<Vec<Manifest>>;
     fn restore(&self, id: &str) -> Result<Vec<String>>;
@@ -63,8 +68,16 @@ impl Backend for Real {
         platform::is_still_installed(app)
     }
 
-    fn scan(&self, app: &InstalledApp, level: ScanLevel) -> Vec<Leftover> {
-        ops::find_leftovers(app, level)
+    fn scan(&self, apps: &[InstalledApp], level: ScanLevel) -> Vec<Leftover> {
+        ops::find_leftovers_many(apps, level)
+    }
+
+    fn create_restore_point(&self, description: &str) -> Result<RestorePoint> {
+        platform::create_restore_point(description)
+    }
+
+    fn pick_window(&self) -> Result<Option<PathBuf>> {
+        platform::pick_window_program(Duration::from_secs(120))
     }
 
     fn remove(&self, app_name: &str, items: &[Leftover]) -> Result<Report> {
@@ -261,6 +274,7 @@ fn leftover(target: Target, confidence: Confidence, reason: &str, size: Option<u
         confidence,
         reason: reason.into(),
         size,
+        owner: None,
     }
 }
 
@@ -284,91 +298,31 @@ impl Backend for Demo {
         self.apps.lock().unwrap().iter().any(|a| a.id == app.id)
     }
 
-    fn scan(&self, app: &InstalledApp, level: ScanLevel) -> Vec<Leftover> {
+    fn scan(&self, apps: &[InstalledApp], level: ScanLevel) -> Vec<Leftover> {
         std::thread::sleep(Duration::from_millis(900));
-        let folder = app.name.split(" (").next().unwrap_or(&app.name).to_string();
-        let publisher = app.publisher.clone().unwrap_or_default();
-        let first = folder.split(' ').next().unwrap_or(&folder).to_string();
-        let mut items = vec![
-            leftover(
-                Target::Path {
-                    path: app.install_location.clone().unwrap_or_default(),
-                    is_dir: true,
-                },
-                Confidence::High,
-                "install location",
-                Some(3_481_600),
-            ),
-            leftover(
-                Target::Path {
-                    path: PathBuf::from(format!(r"C:\Users\you\AppData\Roaming\{folder}")),
-                    is_dir: true,
-                },
-                Confidence::High,
-                "name matches the app (exact)",
-                Some(18_874_368),
-            ),
-            leftover(
-                Target::Path {
-                    path: PathBuf::from(format!(r"C:\ProgramData\{publisher}")),
-                    is_dir: true,
-                },
-                Confidence::Medium,
-                "publisher folder that only holds this app's data",
-                Some(524_288),
-            ),
-            leftover(
-                Target::Path {
-                    path: PathBuf::from(format!(r"C:\Users\you\Desktop\{folder}.lnk")),
-                    is_dir: false,
-                },
-                Confidence::High,
-                "name matches the app (exact)",
-                Some(1_412),
-            ),
-            leftover(
-                Target::RegKey(RegPath::new(
-                    Hive::CurrentUser,
-                    format!(r"SOFTWARE\{publisher}\{folder}"),
-                )),
-                Confidence::High,
-                "app key inside the publisher's key",
-                None,
-            ),
-            leftover(
-                Target::RegValue {
-                    key: RegPath::new(
-                        Hive::CurrentUser,
-                        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
-                    ),
-                    value: format!("{first}Tray"),
-                },
-                Confidence::High,
-                "starts the app when Windows starts",
-                None,
-            ),
-            leftover(
-                Target::Path {
-                    path: PathBuf::from(format!(r"C:\Users\you\AppData\Local\Temp\{first}")),
-                    is_dir: true,
-                },
-                Confidence::Medium,
-                "name matches the app (strong)",
-                Some(73_400_320),
-            ),
-            leftover(
-                Target::Path {
-                    path: PathBuf::from(format!(r"C:\Users\you\Documents\{first} Projects")),
-                    is_dir: true,
-                },
-                Confidence::Low,
-                "key shares a word with the app name",
-                Some(5_242_880),
-            ),
-        ];
-        let min = level.min_confidence();
-        items.retain(|l| l.confidence >= min);
-        items
+        let mut all = Vec::new();
+        for app in apps {
+            let mut items = demo_leftovers(app, level);
+            if apps.len() > 1 {
+                items
+                    .iter_mut()
+                    .for_each(|l| l.owner = Some(app.name.clone()));
+            }
+            all.extend(items);
+        }
+        all
+    }
+
+    fn create_restore_point(&self, _description: &str) -> Result<RestorePoint> {
+        std::thread::sleep(Duration::from_millis(1200));
+        Ok(RestorePoint::Created)
+    }
+
+    fn pick_window(&self) -> Result<Option<PathBuf>> {
+        std::thread::sleep(Duration::from_millis(1500));
+        Ok(Some(PathBuf::from(
+            r"C:\Program Files\CodeLoom IDE\bin\codeloom.exe",
+        )))
     }
 
     fn remove(&self, app_name: &str, items: &[Leftover]) -> Result<Report> {
@@ -428,4 +382,90 @@ impl Backend for Demo {
     fn is_demo(&self) -> bool {
         true
     }
+}
+
+fn demo_leftovers(app: &InstalledApp, level: ScanLevel) -> Vec<Leftover> {
+    let folder = app.name.split(" (").next().unwrap_or(&app.name).to_string();
+    let publisher = app.publisher.clone().unwrap_or_default();
+    let first = folder.split(' ').next().unwrap_or(&folder).to_string();
+    let mut items = vec![
+        leftover(
+            Target::Path {
+                path: app.install_location.clone().unwrap_or_default(),
+                is_dir: true,
+            },
+            Confidence::High,
+            "install location",
+            Some(3_481_600),
+        ),
+        leftover(
+            Target::Path {
+                path: PathBuf::from(format!(r"C:\Users\you\AppData\Roaming\{folder}")),
+                is_dir: true,
+            },
+            Confidence::High,
+            "name matches the app (exact)",
+            Some(18_874_368),
+        ),
+        leftover(
+            Target::Path {
+                path: PathBuf::from(format!(r"C:\ProgramData\{publisher}")),
+                is_dir: true,
+            },
+            Confidence::Medium,
+            "publisher folder that only holds this app's data",
+            Some(524_288),
+        ),
+        leftover(
+            Target::Path {
+                path: PathBuf::from(format!(r"C:\Users\you\Desktop\{folder}.lnk")),
+                is_dir: false,
+            },
+            Confidence::High,
+            "name matches the app (exact)",
+            Some(1_412),
+        ),
+        leftover(
+            Target::RegKey(RegPath::new(
+                Hive::CurrentUser,
+                format!(r"SOFTWARE\{publisher}\{folder}"),
+            )),
+            Confidence::High,
+            "app key inside the publisher's key",
+            None,
+        ),
+        leftover(
+            Target::RegValue {
+                key: RegPath::new(
+                    Hive::CurrentUser,
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run",
+                ),
+                value: format!("{first}Tray"),
+            },
+            Confidence::High,
+            "starts the app when Windows starts",
+            None,
+        ),
+        leftover(
+            Target::Path {
+                path: PathBuf::from(format!(r"C:\Users\you\AppData\Local\Temp\{first}")),
+                is_dir: true,
+            },
+            Confidence::Medium,
+            "name matches the app (strong)",
+            Some(73_400_320),
+        ),
+        leftover(
+            Target::Path {
+                path: PathBuf::from(format!(r"C:\Users\you\Documents\{first} Projects")),
+                is_dir: true,
+            },
+            Confidence::Low,
+            "key shares a word with the app name",
+            Some(5_242_880),
+        ),
+    ];
+    let min = level.min_confidence();
+    items.retain(|l| l.confidence >= min);
+    items
 }

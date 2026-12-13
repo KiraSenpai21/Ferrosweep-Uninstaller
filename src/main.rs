@@ -3,8 +3,8 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use ferrosweep::matcher::AppMatcher;
-use ferrosweep::model::{Confidence, Hive, InstalledApp, Leftover, ScanLevel};
-use ferrosweep::ops::{find_leftovers, human_size, installed_apps};
+use ferrosweep::model::{Confidence, Hive, InstalledApp, Leftover, RestorePoint, ScanLevel};
+use ferrosweep::ops::{find_leftovers, find_leftovers_many, human_size, installed_apps};
 use ferrosweep::{backup, cmdline, leftovers, platform};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
@@ -36,18 +36,26 @@ enum Cmd {
     },
     /// Show everything known about one program.
     Info { app: String },
-    /// Run a program's uninstaller, then remove its leftovers.
+    /// Run programs' uninstallers, then remove their leftovers. Name
+    /// several programs to remove them in one go.
     Uninstall {
-        /// Program name (or part of it) or its registry id.
-        app: String,
+        /// Program names (or parts of them) or registry ids.
+        #[arg(required = true, num_args = 1..)]
+        apps: Vec<String>,
         #[command(flatten)]
         opts: CleanOpts,
-        /// Run the uninstaller silently when the program supports it.
-        #[arg(long)]
-        quiet: bool,
-        /// Skip the program's own uninstaller and only remove leftovers.
+        #[command(flatten)]
+        run: RunOpts,
+        /// Skip the programs' own uninstallers and only remove leftovers.
         #[arg(long)]
         skip_uninstaller: bool,
+    },
+    /// Pick the program to uninstall by clicking one of its windows.
+    Pick {
+        #[command(flatten)]
+        opts: CleanOpts,
+        #[command(flatten)]
+        run: RunOpts,
     },
     /// Look for a program's files and registry entries without changing anything.
     Scan {
@@ -79,6 +87,16 @@ enum Cmd {
 }
 
 #[derive(clap::Args)]
+struct RunOpts {
+    /// Run uninstallers silently when the program supports it.
+    #[arg(long)]
+    quiet: bool,
+    /// Do not create a System Restore point before uninstalling.
+    #[arg(long)]
+    no_restore_point: bool,
+}
+
+#[derive(clap::Args)]
 struct CleanOpts {
     /// How hard to look for leftovers.
     #[arg(long, value_enum, default_value_t = ScanLevel::Standard)]
@@ -103,11 +121,18 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::List { filter, all, json } => cmd_list(filter, all, json),
         Cmd::Info { app } => cmd_info(&app),
         Cmd::Uninstall {
-            app,
+            apps,
             opts,
-            quiet,
+            run,
             skip_uninstaller,
-        } => cmd_uninstall(&app, &opts, quiet, skip_uninstaller),
+        } => {
+            let apps = apps
+                .iter()
+                .map(|q| resolve(q))
+                .collect::<Result<Vec<_>>>()?;
+            cmd_uninstall(apps, &opts, &run, skip_uninstaller)
+        }
+        Cmd::Pick { opts, run } => cmd_pick(&opts, &run),
         Cmd::Scan { app, level, json } => cmd_scan(&app, level, json),
         Cmd::Force {
             name,
@@ -201,7 +226,12 @@ fn print_leftovers(items: &[Leftover], selected: Option<&[bool]>) {
             size,
             l.target
         );
-        println!("{}            {}", " ".repeat(mark.len()), l.reason);
+        let owner = l
+            .owner
+            .as_deref()
+            .map(|o| format!("[{o}] "))
+            .unwrap_or_default();
+        println!("{}            {owner}{}", " ".repeat(mark.len()), l.reason);
     }
 }
 
@@ -265,9 +295,27 @@ fn choose(items: Vec<Leftover>, yes: bool) -> Result<Vec<Leftover>> {
 }
 
 fn clean(app: &InstalledApp, opts: &CleanOpts) -> Result<()> {
+    clean_many(std::slice::from_ref(app), opts)
+}
+
+/// Name for a backup of several programs' leftovers.
+fn batch_name(apps: &[InstalledApp]) -> String {
+    match apps {
+        [one] => one.name.clone(),
+        many => {
+            let names: Vec<&str> = many.iter().map(|a| a.name.as_str()).collect();
+            format!("{} programs: {}", many.len(), names.join(", "))
+        }
+    }
+}
+
+fn clean_many(apps: &[InstalledApp], opts: &CleanOpts) -> Result<()> {
+    if apps.is_empty() {
+        return Ok(());
+    }
     println!("Scanning for leftovers ({:?} scan)…", opts.level);
     let start = Instant::now();
-    let found = find_leftovers(app, opts.level);
+    let found = find_leftovers_many(apps, opts.level);
     println!("Scan took {:.2?}.", start.elapsed());
     if found.is_empty() {
         println!("No leftovers found. All clean.");
@@ -284,7 +332,7 @@ fn clean(app: &InstalledApp, opts: &CleanOpts) -> Result<()> {
         println!("Nothing removed.");
         return Ok(());
     }
-    let report = backup::remove(&app.name, &chosen)?;
+    let report = backup::remove(&batch_name(apps), &chosen)?;
     println!("\nRemoved {} item(s).", report.removed);
     for (what, why) in &report.failed {
         println!("  could not remove {what}: {why}");
@@ -381,58 +429,150 @@ fn wait_until_gone(app: &InstalledApp, interactive: bool) -> Result<bool> {
     Ok(!platform::is_still_installed(app))
 }
 
-fn cmd_uninstall(query: &str, opts: &CleanOpts, quiet: bool, skip_uninstaller: bool) -> Result<()> {
-    let app = resolve(query)?;
-    let interactive = !opts.yes && io::stdin().is_terminal();
-    println!("{} {}", app.name, app.version.as_deref().unwrap_or(""));
-    if let Some(p) = &app.publisher {
-        println!("by {p}");
+/// Create a System Restore point. Returns false if the user does not want
+/// to go on without one.
+fn restore_point(apps: &[InstalledApp], interactive: bool) -> Result<bool> {
+    println!("Creating a System Restore point (this can take a minute)…");
+    let desc = format!("Ferrosweep: before removing {}", batch_name(apps));
+    match platform::create_restore_point(&desc) {
+        Ok(RestorePoint::Created) => println!("Restore point created."),
+        Ok(RestorePoint::Skipped(why)) => {
+            println!("Windows did not create a new restore point: {why}");
+            println!("(Windows allows one every 24 hours by default; the recent one still protects you.)");
+        }
+        Err(e) => {
+            println!("Could not create a restore point: {e:#}");
+            println!("(Restore points need administrator rights and System Protection turned on.)");
+            if interactive {
+                return confirm("Continue without a restore point?");
+            }
+            println!(
+                "Continuing without one; Ferrosweep still backs up every leftover it removes."
+            );
+        }
     }
-    let machine_wide = app
-        .registry_key
-        .as_ref()
-        .is_some_and(|k| k.hive == Hive::LocalMachine);
-    if machine_wide && !platform::is_elevated() {
+    Ok(true)
+}
+
+fn run_uninstaller(
+    app: &InstalledApp,
+    quiet: bool,
+    interactive: bool,
+    single: bool,
+) -> Result<bool> {
+    let Some(c) = cmdline::uninstall_command(app, quiet) else {
         println!(
-            "Warning: this program is installed for all users. Run Ferrosweep as administrator,"
+            "No uninstaller is registered for {}; removing its traces directly.",
+            app.name
         );
-        println!("or the uninstaller may fail and machine-wide leftovers cannot be removed.");
+        return Ok(true);
+    };
+    println!(
+        "Running the uninstaller of {}: \"{}\" {}",
+        app.name, c.program, c.args
+    );
+    let code = platform::run(&c).context("the uninstaller could not be started")?;
+    println!(
+        "Uninstaller finished (exit code {}).",
+        code.map_or("unknown".into(), |c| c.to_string())
+    );
+    if wait_until_gone(app, interactive)? {
+        return Ok(true);
+    }
+    println!(
+        "{} still appears to be installed (the uninstaller may have been cancelled).",
+        app.name
+    );
+    if single && interactive {
+        return confirm(
+            "Scan for leftovers anyway? Files the program still uses could be removed.",
+        );
+    }
+    println!("Its leftovers will not be removed.");
+    Ok(false)
+}
+
+fn cmd_uninstall(
+    apps: Vec<InstalledApp>,
+    opts: &CleanOpts,
+    run: &RunOpts,
+    skip_uninstaller: bool,
+) -> Result<()> {
+    let interactive = !opts.yes && io::stdin().is_terminal();
+    let single = apps.len() == 1;
+    for app in &apps {
+        let by = app
+            .publisher
+            .as_deref()
+            .map(|p| format!(" by {p}"))
+            .unwrap_or_default();
+        println!("{} {}{by}", app.name, app.version.as_deref().unwrap_or(""));
+    }
+    let machine_wide = apps.iter().any(|a| {
+        a.registry_key
+            .as_ref()
+            .is_some_and(|k| k.hive == Hive::LocalMachine)
+    });
+    if machine_wide && !platform::is_elevated() {
+        println!("Warning: installed for all users. Run Ferrosweep as administrator,");
+        println!("or uninstallers may fail and machine-wide leftovers cannot be removed.");
     }
     if opts.dry_run {
-        if let Some(c) = cmdline::uninstall_command(&app, quiet) {
-            println!("Would run: \"{}\" {}", c.program, c.args);
+        for app in &apps {
+            if let Some(c) = cmdline::uninstall_command(app, run.quiet) {
+                println!("Would run: \"{}\" {}", c.program, c.args);
+            }
         }
-        return clean(&app, opts);
+        return clean_many(&apps, opts);
     }
-    if interactive && !confirm(&format!("Uninstall {}?", app.name))? {
+    let question = if single {
+        format!("Uninstall {}?", apps[0].name)
+    } else {
+        format!("Uninstall these {} programs?", apps.len())
+    };
+    if interactive && !confirm(&question)? {
         println!("Cancelled.");
         return Ok(());
     }
-    if !skip_uninstaller {
-        match cmdline::uninstall_command(&app, quiet) {
-            Some(c) => {
-                println!(
-                    "Running the program's uninstaller: \"{}\" {}",
-                    c.program, c.args
-                );
-                let code = platform::run(&c).context("the uninstaller could not be started")?;
-                println!(
-                    "Uninstaller finished (exit code {}).",
-                    code.map_or("unknown".into(), |c| c.to_string())
-                );
-                if !wait_until_gone(&app, interactive)? {
-                    println!("{} still appears to be installed (the uninstaller may have been cancelled).", app.name);
-                    if !interactive || !confirm("Scan for leftovers anyway? Files the program still uses could be removed.")? {
-                        return Ok(());
-                    }
-                }
-            }
-            None => println!(
-                "No uninstaller is registered for this program; removing its traces directly."
-            ),
+    if !skip_uninstaller && !run.no_restore_point && !restore_point(&apps, interactive)? {
+        println!("Cancelled.");
+        return Ok(());
+    }
+    let mut done = Vec::new();
+    for (n, app) in apps.iter().enumerate() {
+        if !single {
+            println!("\n[{}/{}] {}", n + 1, apps.len(), app.name);
+        }
+        if skip_uninstaller {
+            done.push(app.clone());
+            continue;
+        }
+        match run_uninstaller(app, run.quiet, interactive, single) {
+            Ok(true) => done.push(app.clone()),
+            Ok(false) => {}
+            Err(e) if single => return Err(e),
+            Err(e) => println!("Skipping {}: {e:#}", app.name),
         }
     }
-    clean(&app, opts)
+    println!();
+    clean_many(&done, opts)
+}
+
+fn cmd_pick(opts: &CleanOpts, run: &RunOpts) -> Result<()> {
+    println!("Click any window of the program you want to uninstall (Esc cancels)…");
+    let Some(exe) = platform::pick_window_program(Duration::from_secs(120))? else {
+        println!("Cancelled.");
+        return Ok(());
+    };
+    println!("That window belongs to {}", exe.display());
+    let apps = installed_apps(true)?;
+    let Some(i) = ferrosweep::ops::find_app_for_exe(&apps, &exe) else {
+        bail!(
+            "no installed program owns {}. If it was already deleted, use `ferrosweep force`.",
+            exe.display()
+        );
+    };
+    cmd_uninstall(vec![apps[i].clone()], opts, run, false)
 }
 
 fn cmd_scan(query: &str, level: ScanLevel, json: bool) -> Result<()> {

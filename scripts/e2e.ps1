@@ -1,6 +1,7 @@
-# End-to-end test on a real Windows machine: registers a fake program,
-# uninstalls it with Ferrosweep and checks the leftovers are gone, then
-# restores the backup and checks they are back.
+# End-to-end test on a real Windows machine: registers two fake programs,
+# uninstalls both in one batch with Ferrosweep and checks the leftovers are
+# gone, then restores the backup and checks they are back.
+# (System Restore does not exist on Windows Server, so it is skipped here.)
 param([Parameter(Mandatory)] [string] $Exe)
 $ErrorActionPreference = 'Stop'
 $Exe = (Resolve-Path $Exe).Path
@@ -12,6 +13,9 @@ $unrelated = Join-Path $env:APPDATA 'SomethingElse'
 $uninstKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Widgetron_is1'
 $runKey    = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $settings  = 'HKCU:\Software\Acme\Widgetron'
+$gizmo     = Join-Path $env:LOCALAPPDATA 'Programs\Gizmotron'
+$gizmoData = Join-Path $env:LOCALAPPDATA 'Gizmotron'
+$gizmoKey  = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Gizmotron'
 
 function Check($cond, $what) {
     if (-not $cond) { throw "FAILED: $what" }
@@ -36,6 +40,17 @@ New-Item -Force $settings | Out-Null
 Set-ItemProperty $settings Theme 'dark'
 Set-ItemProperty $runKey WidgetronTray "`"$install\bin\widgetron.exe`" --tray"
 
+# Second fake program, removed in the same batch.
+New-Item -ItemType Directory -Force "$gizmo\app", $gizmoData | Out-Null
+Set-Content "$gizmo\app\gizmo.exe" 'x'
+Set-Content "$gizmoData\cache.bin" 'cache'
+New-Item -Force $gizmoKey | Out-Null
+Set-ItemProperty $gizmoKey DisplayName 'Gizmotron'
+Set-ItemProperty $gizmoKey Publisher 'Gizmo Works'
+Set-ItemProperty $gizmoKey InstallLocation $gizmo
+$gizmoReg = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Gizmotron'
+Set-ItemProperty $gizmoKey UninstallString "cmd.exe /c rmdir /s /q `"$gizmo\app`" && reg delete `"$gizmoReg`" /f"
+
 # --- listing and scanning
 $list = & $Exe list widgetron | Out-String
 Write-Host $list
@@ -44,13 +59,15 @@ $scan = & $Exe scan widgetron --json | ConvertFrom-Json
 Check ($scan.Count -ge 4) "scan finds leftovers ($($scan.Count))"
 
 # --- uninstall
-$out = & $Exe uninstall widgetron --yes | Out-String
+$out = & $Exe uninstall widgetron gizmotron --yes --no-restore-point | Out-String
 Write-Host $out
 Check ($LASTEXITCODE -eq 0) 'uninstall succeeded'
 Check (-not (Test-Path $install)) 'install folder removed'
 Check (-not (Test-Path $appdata)) 'AppData folder removed'
 Check (-not (Test-Path 'HKCU:\Software\Acme')) 'settings key removed'
 Check ($null -eq (Get-ItemProperty $runKey -Name WidgetronTray -ErrorAction SilentlyContinue)) 'autostart entry removed'
+Check (-not (Test-Path $gizmo)) 'second program folder removed'
+Check (-not (Test-Path $gizmoData)) 'second program data removed'
 Check (Test-Path "$unrelated\keep.txt") 'unrelated data untouched'
 
 # --- restore
@@ -61,4 +78,5 @@ Check ($LASTEXITCODE -eq 0) 'restore succeeded'
 Check (Test-Path "$appdata\Widgetron\settings.ini") 'AppData folder restored'
 Check ((Get-ItemProperty $settings).Theme -eq 'dark') 'settings key restored'
 Check ($null -ne (Get-ItemProperty $runKey -Name WidgetronTray -ErrorAction SilentlyContinue)) 'autostart entry restored'
+Check (Test-Path "$gizmoData\cache.bin") 'second program data restored'
 Write-Host 'All end-to-end checks passed.'

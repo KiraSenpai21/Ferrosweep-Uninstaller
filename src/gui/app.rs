@@ -6,13 +6,15 @@ use crate::backend::{Backend, UninstallOutcome};
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense};
 use egui_extras::{Column, TableBuilder};
 use ferrosweep::backup::{Manifest, Report};
-use ferrosweep::model::{Confidence, Hive, InstalledApp, Leftover, ScanLevel};
-use ferrosweep::ops::human_size;
+use ferrosweep::model::{Confidence, Hive, InstalledApp, Leftover, RestorePoint, ScanLevel};
+use ferrosweep::ops::{find_app_for_exe, human_size};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
 const ACCENT: Color32 = Color32::from_rgb(0xD9, 0x6C, 0x2C);
+const ERROR: Color32 = Color32::from_rgb(0xD0, 0x45, 0x45);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -31,17 +33,27 @@ enum SortBy {
 /// The dialog currently shown on top of the window.
 enum Task {
     None,
-    ConfirmUninstall(InstalledApp),
+    ConfirmUninstall(Vec<InstalledApp>),
     Busy {
         title: String,
         detail: String,
     },
-    StillInstalled(InstalledApp),
+    RestorePointFailed {
+        apps: Vec<InstalledApp>,
+        error: String,
+    },
+    /// Some uninstallers finished but their programs are still listed.
+    StillInstalled {
+        done: Vec<InstalledApp>,
+        waiting: Vec<InstalledApp>,
+    },
     Review {
-        app: InstalledApp,
+        title: String,
+        backup_name: String,
         items: Vec<Leftover>,
         selected: Vec<bool>,
         can_remove: bool,
+        show_owner: bool,
     },
     Finished {
         title: String,
@@ -53,22 +65,32 @@ enum Task {
         folder: String,
     },
     ConfirmDeleteBackup(Manifest),
+    PickIntro,
+    Picked {
+        app: Box<InstalledApp>,
+        exe: PathBuf,
+    },
 }
 
 /// Results coming back from background threads.
 enum Msg {
     Apps(Result<Vec<InstalledApp>, String>),
-    Uninstalled {
-        app: InstalledApp,
-        result: Result<UninstallOutcome, String>,
+    RestorePoint {
+        apps: Vec<InstalledApp>,
+        result: Result<RestorePoint, String>,
     },
+    Progress {
+        title: String,
+        detail: String,
+    },
+    Uninstalled(Vec<(InstalledApp, Result<UninstallOutcome, String>)>),
     Scanned {
-        app: InstalledApp,
+        apps: Vec<InstalledApp>,
         items: Vec<Leftover>,
         can_remove: bool,
     },
     Removed {
-        app_name: String,
+        name: String,
         report: Result<Report, String>,
     },
     Backups(Result<Vec<Manifest>, String>),
@@ -77,18 +99,23 @@ enum Msg {
         result: Result<Vec<String>, String>,
     },
     Deleted(Result<String, String>),
+    Picked(Result<Option<PathBuf>, String>),
 }
 
 /// User actions collected while drawing, applied afterwards.
 enum Action {
     Refresh,
     Select(String),
-    AskUninstall(InstalledApp),
-    Uninstall(InstalledApp),
+    Toggle(String),
+    SetChecked(Vec<String>, bool),
+    AskUninstall(Vec<InstalledApp>),
+    Uninstall(Vec<InstalledApp>),
+    ContinueWithoutRestorePoint(Vec<InstalledApp>),
     Forced(InstalledApp),
     ScanOnly(InstalledApp),
-    CheckAgain(InstalledApp),
-    ScanAnyway(InstalledApp),
+    CheckAgain,
+    ContinueWithoutWaiting,
+    ScanAnyway,
     Remove,
     CloseTask,
     OpenForceForm,
@@ -99,6 +126,8 @@ enum Action {
     DeleteBackup(String),
     OpenFolder(PathBuf),
     Elevate,
+    OpenPick,
+    StartPick,
 }
 
 pub struct FerroApp {
@@ -113,9 +142,14 @@ pub struct FerroApp {
     show_system: bool,
     sort: (SortBy, bool),
     selected: Option<String>,
+    /// Programs ticked for removal together.
+    checked: BTreeSet<String>,
     level: ScanLevel,
     quiet: bool,
+    restore_point: bool,
     task: Task,
+    /// Things worth reporting at the end of the current uninstall.
+    notes: Vec<String>,
     backups: Vec<Manifest>,
     backups_error: Option<String>,
     status: String,
@@ -179,6 +213,21 @@ fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(egui::Button::new(RichText::new(text).color(Color32::WHITE).strong()).fill(ACCENT))
 }
 
+/// Name for a cleanup of one or several programs.
+fn batch_name(apps: &[InstalledApp]) -> String {
+    match apps {
+        [one] => one.name.clone(),
+        many => {
+            let names: Vec<&str> = many.iter().map(|a| a.name.as_str()).collect();
+            format!("{} programs: {}", many.len(), names.join(", "))
+        }
+    }
+}
+
+fn err(e: anyhow::Error) -> String {
+    format!("{e:#}")
+}
+
 impl FerroApp {
     pub fn new(cc: &eframe::CreationContext<'_>, backend: Arc<dyn Backend>) -> Self {
         let ctx = &cc.egui_ctx;
@@ -200,9 +249,12 @@ impl FerroApp {
             show_system: false,
             sort: (SortBy::Name, true),
             selected: None,
+            checked: BTreeSet::new(),
             level: ScanLevel::Standard,
             quiet: false,
+            restore_point: true,
             task: Task::None,
+            notes: Vec::new(),
             backups: Vec::new(),
             backups_error: None,
             status: String::new(),
@@ -221,12 +273,22 @@ impl FerroApp {
         app
     }
 
-    fn spawn(&self, ctx: &egui::Context, job: impl FnOnce(&dyn Backend) -> Msg + Send + 'static) {
+    /// Run `job` on a background thread. It can report progress through
+    /// the function it is given; its result comes back as a message.
+    fn spawn(
+        &self,
+        ctx: &egui::Context,
+        job: impl FnOnce(&dyn Backend, &dyn Fn(String, String)) -> Msg + Send + 'static,
+    ) {
         let backend = self.backend.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let msg = job(&*backend);
+            let progress = |title: String, detail: String| {
+                let _ = tx.send(Msg::Progress { title, detail });
+                ctx.request_repaint();
+            };
+            let msg = job(&*backend, &progress);
             let _ = tx.send(msg);
             ctx.request_repaint();
         });
@@ -234,30 +296,76 @@ impl FerroApp {
 
     fn refresh(&mut self, ctx: &egui::Context) {
         self.loading = true;
-        self.spawn(ctx, |b| {
-            Msg::Apps(b.list_apps().map_err(|e| format!("{e:#}")))
-        });
+        self.spawn(ctx, |b, _| Msg::Apps(b.list_apps().map_err(err)));
     }
 
     fn load_backups(&mut self, ctx: &egui::Context) {
-        self.spawn(ctx, |b| {
-            Msg::Backups(b.backups().map_err(|e| format!("{e:#}")))
+        self.spawn(ctx, |b, _| Msg::Backups(b.backups().map_err(err)));
+    }
+
+    fn finish(&mut self, title: &str, mut lines: Vec<String>) {
+        lines.append(&mut self.notes);
+        self.task = Task::Finished {
+            title: title.into(),
+            lines,
+        };
+    }
+
+    /// Step 1 of uninstalling: the restore point, if wanted.
+    fn begin_uninstall(&mut self, ctx: &egui::Context, apps: Vec<InstalledApp>) {
+        self.notes.clear();
+        if !self.restore_point {
+            return self.run_uninstallers(ctx, apps);
+        }
+        self.task = Task::Busy {
+            title: "Creating a System Restore point".into(),
+            detail: "Windows is saving the current state of the system, so you can roll back if an uninstaller breaks something. This can take a minute.".into(),
+        };
+        let desc = format!("Ferrosweep: before removing {}", batch_name(&apps));
+        self.spawn(ctx, move |b, _| {
+            let result = b.create_restore_point(&desc).map_err(err);
+            Msg::RestorePoint { apps, result }
         });
     }
 
-    fn start_scan(&mut self, ctx: &egui::Context, app: InstalledApp, can_remove: bool) {
+    /// Step 2: run each program's uninstaller in turn.
+    fn run_uninstallers(&mut self, ctx: &egui::Context, apps: Vec<InstalledApp>) {
         self.task = Task::Busy {
-            title: format!("Scanning for leftovers of {}", app.name),
+            title: "Uninstalling".into(),
+            detail: String::new(),
+        };
+        let quiet = self.quiet;
+        self.spawn(ctx, move |b, progress| {
+            let total = apps.len();
+            let mut results = Vec::new();
+            for (n, app) in apps.into_iter().enumerate() {
+                let title = if total > 1 {
+                    format!("Uninstalling {} ({} of {total})", app.name, n + 1)
+                } else {
+                    format!("Uninstalling {}", app.name)
+                };
+                progress(title, "Running the program's own uninstaller. Answer its questions if it shows a window.".into());
+                let result = b.uninstall(&app, quiet).map_err(err);
+                results.push((app, result));
+            }
+            Msg::Uninstalled(results)
+        });
+    }
+
+    /// Step 3: look for what the programs left behind.
+    fn start_scan(&mut self, ctx: &egui::Context, apps: Vec<InstalledApp>, can_remove: bool) {
+        self.task = Task::Busy {
+            title: format!("Scanning for leftovers of {}", batch_name(&apps)),
             detail: format!(
                 "{} scan of program folders, user data and the registry…",
                 level_label(self.level)
             ),
         };
         let level = self.level;
-        self.spawn(ctx, move |b| {
-            let items = b.scan(&app, level);
+        self.spawn(ctx, move |b, _| {
+            let items = b.scan(&apps, level);
             Msg::Scanned {
-                app,
+                apps,
                 items,
                 can_remove,
             }
@@ -270,76 +378,106 @@ impl FerroApp {
                 self.loading = false;
                 self.apps_error = None;
                 self.apps = apps;
-                if let Some(sel) = &self.selected {
-                    if !self.apps.iter().any(|a| app_key(a) == *sel) {
-                        self.selected = None;
-                    }
+                let keys: BTreeSet<String> = self.apps.iter().map(app_key).collect();
+                self.checked.retain(|k| keys.contains(k));
+                if self.selected.as_ref().is_some_and(|k| !keys.contains(k)) {
+                    self.selected = None;
                 }
             }
             Msg::Apps(Err(e)) => {
                 self.loading = false;
                 self.apps_error = Some(e);
             }
-            Msg::Uninstalled { app, result } => match result {
-                Ok(o) if o.command.is_none() => {
-                    self.status = format!(
-                        "{} has no uninstaller registered; removing its traces directly.",
-                        app.name
-                    );
-                    self.start_scan(ctx, app, true);
+            Msg::RestorePoint { apps, result } => match result {
+                Ok(RestorePoint::Created) => {
+                    self.status = "System Restore point created.".into();
+                    self.run_uninstallers(ctx, apps);
                 }
-                Ok(o) => {
-                    self.status = format!(
-                        "Uninstaller of {} finished (exit code {}).",
-                        app.name,
-                        o.exit_code.map_or("unknown".into(), |c| c.to_string())
-                    );
-                    if o.gone {
-                        self.start_scan(ctx, app, true);
-                    } else {
-                        self.task = Task::StillInstalled(app);
-                    }
+                Ok(RestorePoint::Skipped(why)) => {
+                    self.status = format!("Windows kept its recent restore point instead of making a new one ({why}).");
+                    self.run_uninstallers(ctx, apps);
                 }
-                Err(e) => {
-                    self.task = Task::Finished {
-                        title: "The uninstaller could not be started".into(),
-                        lines: vec![
-                            e,
-                            "You can still remove the program's traces with \"Forced uninstall\"."
-                                .into(),
-                        ],
-                    }
-                }
+                Err(error) => self.task = Task::RestorePointFailed { apps, error },
             },
+            Msg::Progress { title, detail } => {
+                if matches!(self.task, Task::Busy { .. }) {
+                    self.task = Task::Busy { title, detail };
+                }
+            }
+            Msg::Uninstalled(results) => {
+                let mut done = Vec::new();
+                let mut waiting = Vec::new();
+                for (app, result) in results {
+                    match result {
+                        Ok(o) if o.command.is_none() => {
+                            self.notes.push(format!(
+                                "{} has no uninstaller registered; its traces were looked for directly.",
+                                app.name
+                            ));
+                            done.push(app);
+                        }
+                        Ok(o) => {
+                            self.status = format!(
+                                "Uninstaller of {} finished (exit code {}).",
+                                app.name,
+                                o.exit_code.map_or("unknown".into(), |c| c.to_string())
+                            );
+                            if o.gone {
+                                done.push(app);
+                            } else {
+                                waiting.push(app);
+                            }
+                        }
+                        Err(e) => self.notes.push(format!(
+                            "The uninstaller of {} could not be started ({e}). \"Forced uninstall\" can still remove its traces.",
+                            app.name
+                        )),
+                    }
+                }
+                if !waiting.is_empty() {
+                    self.task = Task::StillInstalled { done, waiting };
+                } else if !done.is_empty() {
+                    self.start_scan(ctx, done, true);
+                } else {
+                    self.finish("Nothing was uninstalled", Vec::new());
+                    self.refresh(ctx);
+                }
+            }
             Msg::Scanned {
-                app,
+                apps,
                 items,
                 can_remove,
             } => {
                 if items.is_empty() {
-                    self.task = Task::Finished {
-                        title: "All clean".into(),
-                        lines: vec![format!("No leftovers of {} were found.", app.name)],
-                    };
+                    self.finish(
+                        "All clean",
+                        vec![format!("No leftovers of {} were found.", batch_name(&apps))],
+                    );
                     self.refresh(ctx);
                 } else {
                     let selected = items
                         .iter()
                         .map(|l| l.confidence >= Confidence::Medium)
                         .collect();
+                    let title = match apps.as_slice() {
+                        [one] => format!("Leftovers of {}", one.name),
+                        many => format!("Leftovers of {} programs", many.len()),
+                    };
                     self.task = Task::Review {
-                        app,
+                        title,
+                        backup_name: batch_name(&apps),
+                        show_owner: apps.len() > 1,
                         items,
                         selected,
                         can_remove,
                     };
                 }
             }
-            Msg::Removed { app_name, report } => {
+            Msg::Removed { name, report } => {
                 let lines = match report {
                     Ok(r) => {
                         let mut lines = vec![format!(
-                            "Removed {} item(s) left behind by {app_name}.",
+                            "Removed {} item(s) left behind by {name}.",
                             r.removed
                         )];
                         for (what, why) in &r.failed {
@@ -354,10 +492,7 @@ impl FerroApp {
                     }
                     Err(e) => vec![format!("Removal failed: {e}")],
                 };
-                self.task = Task::Finished {
-                    title: "Cleanup finished".into(),
-                    lines,
-                };
+                self.finish("Cleanup finished", lines);
                 self.refresh(ctx);
                 self.load_backups(ctx);
             }
@@ -369,20 +504,14 @@ impl FerroApp {
                 Err(e) => self.backups_error = Some(e),
             },
             Msg::Restored { id, result } => {
-                self.task = match result {
-                    Ok(errors) if errors.is_empty() => Task::Finished {
-                        title: "Restored".into(),
-                        lines: vec![format!("Everything from backup {id} is back in place.")],
-                    },
-                    Ok(errors) => Task::Finished {
-                        title: "Restored with problems".into(),
-                        lines: errors,
-                    },
-                    Err(e) => Task::Finished {
-                        title: "Restore failed".into(),
-                        lines: vec![e],
-                    },
-                };
+                match result {
+                    Ok(errors) if errors.is_empty() => self.finish(
+                        "Restored",
+                        vec![format!("Everything from backup {id} is back in place.")],
+                    ),
+                    Ok(errors) => self.finish("Restored with problems", errors),
+                    Err(e) => self.finish("Restore failed", vec![e]),
+                }
                 self.load_backups(ctx);
                 self.refresh(ctx);
             }
@@ -393,6 +522,31 @@ impl FerroApp {
                 };
                 self.load_backups(ctx);
             }
+            Msg::Picked(result) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                match result {
+                    Ok(None) => {
+                        self.task = Task::None;
+                        self.status = "Picking a window was cancelled.".into();
+                    }
+                    Ok(Some(exe)) => match find_app_for_exe(&self.apps, &exe) {
+                        Some(i) => {
+                            let app = self.apps[i].clone();
+                            self.selected = Some(app_key(&app));
+                            self.task = Task::Picked { app: Box::new(app), exe };
+                        }
+                        None => self.finish(
+                            "No installed program found",
+                            vec![
+                                format!("That window belongs to {}.", exe.display()),
+                                "It is not in the list of installed programs. If it was already deleted, use \"Clean up a deleted program…\" to remove its traces.".into(),
+                            ],
+                        ),
+                    },
+                    Err(e) => self.finish("Could not identify the window", vec![e]),
+                }
+            }
         }
     }
 
@@ -400,31 +554,88 @@ impl FerroApp {
         match action {
             Action::Refresh => self.refresh(ctx),
             Action::Select(k) => self.selected = Some(k),
-            Action::AskUninstall(app) => self.task = Task::ConfirmUninstall(app),
-            Action::Uninstall(app) => {
-                self.task = Task::Busy {
-                    title: format!("Uninstalling {}", app.name),
-                    detail: "Running the program's own uninstaller. Answer its questions if it shows a window.".into(),
-                };
-                let quiet = self.quiet;
-                self.spawn(ctx, move |b| {
-                    let result = b.uninstall(&app, quiet).map_err(|e| format!("{e:#}"));
-                    Msg::Uninstalled { app, result }
-                });
-            }
-            Action::Forced(app) => self.start_scan(ctx, app, true),
-            Action::ScanOnly(app) => self.start_scan(ctx, app, false),
-            Action::CheckAgain(app) => {
-                if self.backend.is_still_installed(&app) {
-                    self.status = format!("{} still appears to be installed.", app.name);
-                } else {
-                    self.start_scan(ctx, app, true);
+            Action::Toggle(k) => {
+                if !self.checked.remove(&k) {
+                    self.checked.insert(k);
                 }
             }
-            Action::ScanAnyway(app) => self.start_scan(ctx, app, true),
+            Action::SetChecked(keys, on) => {
+                for k in keys {
+                    if on {
+                        self.checked.insert(k);
+                    } else {
+                        self.checked.remove(&k);
+                    }
+                }
+            }
+            Action::AskUninstall(apps) => {
+                // Several programs: silent uninstallers save a lot of clicking.
+                if apps.len() > 1 {
+                    self.quiet = true;
+                }
+                self.task = Task::ConfirmUninstall(apps)
+            }
+            Action::Uninstall(apps) => self.begin_uninstall(ctx, apps),
+            Action::ContinueWithoutRestorePoint(apps) => {
+                self.notes
+                    .push("No System Restore point was created.".into());
+                self.run_uninstallers(ctx, apps)
+            }
+            Action::Forced(app) => {
+                self.notes.clear();
+                self.start_scan(ctx, vec![app], true)
+            }
+            Action::ScanOnly(app) => {
+                self.notes.clear();
+                self.start_scan(ctx, vec![app], false)
+            }
+            Action::CheckAgain => {
+                let Task::StillInstalled { done, waiting } = &mut self.task else {
+                    return;
+                };
+                let (still, gone): (Vec<_>, Vec<_>) = waiting
+                    .drain(..)
+                    .partition(|a| self.backend.is_still_installed(a));
+                done.extend(gone);
+                *waiting = still;
+                if waiting.is_empty() {
+                    let done = std::mem::take(done);
+                    self.start_scan(ctx, done, true);
+                } else {
+                    self.status =
+                        format!("{} program(s) still appear to be installed.", waiting.len());
+                }
+            }
+            Action::ContinueWithoutWaiting => {
+                let Task::StillInstalled { done, waiting } =
+                    std::mem::replace(&mut self.task, Task::None)
+                else {
+                    return;
+                };
+                let names: Vec<&str> = waiting.iter().map(|a| a.name.as_str()).collect();
+                self.notes.push(format!(
+                    "Still installed, so their leftovers were left alone: {}.",
+                    names.join(", ")
+                ));
+                if done.is_empty() {
+                    self.finish("Nothing was uninstalled", Vec::new());
+                    self.refresh(ctx);
+                } else {
+                    self.start_scan(ctx, done, true);
+                }
+            }
+            Action::ScanAnyway => {
+                let Task::StillInstalled { mut done, waiting } =
+                    std::mem::replace(&mut self.task, Task::None)
+                else {
+                    return;
+                };
+                done.extend(waiting);
+                self.start_scan(ctx, done, true);
+            }
             Action::Remove => {
                 let Task::Review {
-                    app,
+                    backup_name,
                     items,
                     selected,
                     ..
@@ -441,11 +652,10 @@ impl FerroApp {
                     title: format!("Removing {} item(s)", chosen.len()),
                     detail: "Backing up each item, then removing it…".into(),
                 };
-                let name = app.name.clone();
-                self.spawn(ctx, move |b| {
-                    let report = b.remove(&name, &chosen).map_err(|e| format!("{e:#}"));
+                self.spawn(ctx, move |b, _| {
+                    let report = b.remove(&backup_name, &chosen).map_err(err);
                     Msg::Removed {
-                        app_name: name,
+                        name: backup_name,
                         report,
                     }
                 });
@@ -472,28 +682,26 @@ impl FerroApp {
                     .filter(|p| !p.is_empty())
                     .map(PathBuf::from);
                 let app = InstalledApp::manual(name.trim(), publisher, folder);
-                self.start_scan(ctx, app, true);
+                self.notes.clear();
+                self.start_scan(ctx, vec![app], true);
             }
             Action::LoadBackups => self.load_backups(ctx),
             Action::Restore(id) => {
+                self.notes.clear();
                 self.task = Task::Busy {
                     title: "Restoring".into(),
                     detail: format!("Putting back everything from {id}…"),
                 };
-                self.spawn(ctx, move |b| {
-                    let result = b.restore(&id).map_err(|e| format!("{e:#}"));
+                self.spawn(ctx, move |b, _| {
+                    let result = b.restore(&id).map_err(err);
                     Msg::Restored { id, result }
                 });
             }
             Action::AskDeleteBackup(m) => self.task = Task::ConfirmDeleteBackup(m),
             Action::DeleteBackup(id) => {
                 self.task = Task::None;
-                self.spawn(ctx, move |b| {
-                    Msg::Deleted(
-                        b.delete_backup(&id)
-                            .map(|_| id)
-                            .map_err(|e| format!("{e:#}")),
-                    )
+                self.spawn(ctx, move |b, _| {
+                    Msg::Deleted(b.delete_backup(&id).map(|_| id).map_err(err))
                 });
             }
             Action::OpenFolder(p) => open_folder(&p),
@@ -503,6 +711,16 @@ impl FerroApp {
                 } else {
                     self.status = "Could not restart as administrator.".into();
                 }
+            }
+            Action::OpenPick => self.task = Task::PickIntro,
+            Action::StartPick => {
+                self.notes.clear();
+                self.task = Task::Busy {
+                    title: "Click a window of the program to remove".into(),
+                    detail: "Ferrosweep is minimized until you click. Press Esc to cancel.".into(),
+                };
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                self.spawn(ctx, |b, _| Msg::Picked(b.pick_window().map_err(err)));
             }
         }
     }
@@ -686,7 +904,7 @@ impl FerroApp {
             )
             .clicked()
         {
-            actions.push(Action::AskUninstall(app.clone()));
+            actions.push(Action::AskUninstall(vec![app.clone()]));
         }
         if ui
             .add_sized(full, egui::Button::new("Forced uninstall"))
@@ -711,11 +929,18 @@ impl FerroApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
                     .hint_text("Search programs or publishers")
-                    .desired_width(280.0),
+                    .desired_width(230.0),
             );
-            ui.checkbox(&mut self.show_system, "Show system components and updates");
+            ui.checkbox(&mut self.show_system, "Show system components");
             if ui.button("Refresh").clicked() {
                 actions.push(Action::Refresh);
+            }
+            if ui
+                .button("Pick a window…")
+                .on_hover_text("Find a program by clicking one of its windows")
+                .clicked()
+            {
+                actions.push(Action::OpenPick);
             }
             if ui
                 .button("Clean up a deleted program…")
@@ -726,6 +951,30 @@ impl FerroApp {
             }
             if self.loading {
                 ui.spinner();
+            }
+        });
+        // Always shown, so the list does not jump when the first box is ticked.
+        let picked: Vec<InstalledApp> = self
+            .apps
+            .iter()
+            .filter(|a| self.checked.contains(&app_key(a)))
+            .cloned()
+            .collect();
+        ui.horizontal(|ui| {
+            if picked.is_empty() {
+                ui.label(
+                    RichText::new("Tick several programs to uninstall them in one go.").weak(),
+                );
+                return;
+            }
+            if primary_button(ui, &format!("Uninstall {} ticked", picked.len())).clicked() {
+                actions.push(Action::AskUninstall(picked.clone()));
+            }
+            if ui.button("Untick all").clicked() {
+                actions.push(Action::SetChecked(
+                    picked.iter().map(app_key).collect(),
+                    false,
+                ));
             }
         });
         ui.add_space(4.0);
@@ -771,12 +1020,17 @@ impl FerroApp {
         };
         let available = ui.available_height() - 24.0;
         let selected = self.selected.clone();
+        let checked = &self.checked;
+        let visible_keys: Vec<String> = visible.iter().map(|&i| app_key(&self.apps[i])).collect();
+        let all_ticked =
+            !visible_keys.is_empty() && visible_keys.iter().all(|k| checked.contains(k));
         TableBuilder::new(ui)
             .id_salt("programs")
             .striped(true)
             .resizable(true)
             .sense(Sense::click())
             .cell_layout(Layout::left_to_right(Align::Center))
+            .column(Column::exact(24.0))
             .column(Column::remainder().at_least(220.0).clip(true))
             .column(Column::initial(110.0).at_least(60.0).clip(true))
             .column(Column::initial(190.0).at_least(80.0).clip(true))
@@ -784,6 +1038,16 @@ impl FerroApp {
             .column(Column::initial(95.0).at_least(70.0))
             .max_scroll_height(available)
             .header(24.0, |mut row| {
+                row.col(|ui| {
+                    let mut all = all_ticked;
+                    if ui
+                        .add(egui::Checkbox::without_text(&mut all))
+                        .on_hover_text("Tick every program shown")
+                        .changed()
+                    {
+                        actions.push(Action::SetChecked(visible_keys.clone(), all));
+                    }
+                });
                 row.col(|ui| header(ui, "Name", SortBy::Name));
                 row.col(|ui| {
                     ui.label(RichText::new("Version").strong());
@@ -797,6 +1061,12 @@ impl FerroApp {
                     let a = &self.apps[visible[row.index()]];
                     let key = app_key(a);
                     row.set_selected(selected.as_deref() == Some(key.as_str()));
+                    row.col(|ui| {
+                        let mut on = checked.contains(&key);
+                        if ui.add(egui::Checkbox::without_text(&mut on)).changed() {
+                            actions.push(Action::Toggle(key.clone()));
+                        }
+                    });
                     row.col(|ui| {
                         ui.add(egui::Label::new(&a.name).truncate().selectable(false));
                     });
@@ -838,7 +1108,7 @@ impl FerroApp {
                     let resp = row.response();
                     if resp.double_clicked() {
                         actions.push(Action::Select(key.clone()));
-                        actions.push(Action::AskUninstall(a.clone()));
+                        actions.push(Action::AskUninstall(vec![a.clone()]));
                     } else if resp.clicked() {
                         actions.push(Action::Select(key));
                     }
@@ -921,15 +1191,43 @@ impl FerroApp {
         }
         let quiet = &mut self.quiet;
         let level = &mut self.level;
-        egui::Modal::new(egui::Id::unique("task")).show(ctx, |ui| match &mut self.task {
+        let restore_point = &mut self.restore_point;
+        let notes = &self.notes;
+        // Esc (or a click beside the dialog) closes dialogs where nothing is
+        // running and closing loses nothing.
+        let closable = matches!(
+            self.task,
+            Task::ConfirmUninstall(_)
+                | Task::Finished { .. }
+                | Task::ForceForm { .. }
+                | Task::ConfirmDeleteBackup(_)
+                | Task::PickIntro
+                | Task::Picked { .. }
+        );
+        let response = egui::Modal::new(egui::Id::unique("task")).show(ctx, |ui| match &mut self.task {
             Task::None => {}
-            Task::ConfirmUninstall(app) => {
-                ui.set_width(460.0);
-                ui.heading(format!("Uninstall {}?", app.name));
+            Task::ConfirmUninstall(apps) => {
+                ui.set_width(480.0);
+                match apps.as_slice() {
+                    [one] => ui.heading(format!("Uninstall {}?", one.name)),
+                    many => ui.heading(format!("Uninstall {} programs?", many.len())),
+                };
                 ui.add_space(6.0);
-                ui.label("Ferrosweep will run the program's own uninstaller, then look for leftover files, folders and registry entries. You choose what to remove.");
+                if apps.len() > 1 {
+                    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                        for a in apps.iter() {
+                            ui.label(format!("•  {}", a.name));
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label("Their uninstallers run one after another, then Ferrosweep looks for everything they left behind and shows it all in one list.");
+                } else {
+                    ui.label("Ferrosweep will run the program's own uninstaller, then look for leftover files, folders and registry entries. You choose what to remove.");
+                }
                 ui.add_space(8.0);
-                ui.checkbox(quiet, "Run the uninstaller silently, if the program supports it");
+                ui.checkbox(restore_point, "Create a System Restore point first")
+                    .on_hover_text("Lets you roll Windows back if an uninstaller breaks something. Needs administrator rights.");
+                ui.checkbox(quiet, "Run uninstallers silently, if the programs support it");
                 ui.horizontal(|ui| {
                     ui.label("Leftover scan:");
                     egui::ComboBox::from_id_salt("level_modal").selected_text(level_label(*level)).show_ui(ui, |ui| {
@@ -941,7 +1239,24 @@ impl FerroApp {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if primary_button(ui, "Uninstall").clicked() {
-                        actions.push(Action::Uninstall(app.clone()));
+                        actions.push(Action::Uninstall(apps.clone()));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        actions.push(Action::CloseTask);
+                    }
+                });
+            }
+            Task::RestorePointFailed { apps, error } => {
+                ui.set_width(480.0);
+                ui.heading("No restore point was created");
+                ui.add_space(6.0);
+                ui.colored_label(ERROR, error.as_str());
+                ui.label("Restore points need administrator rights and System Protection turned on for the system drive (Control Panel > System > System Protection).");
+                ui.label("Ferrosweep still backs up every leftover it removes, but it cannot undo what the programs' own uninstallers do.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "Continue without it").clicked() {
+                        actions.push(Action::ContinueWithoutRestorePoint(apps.clone()));
                     }
                     if ui.button("Cancel").clicked() {
                         actions.push(Action::CloseTask);
@@ -957,28 +1272,39 @@ impl FerroApp {
                 ui.add_space(4.0);
                 ui.label(detail.as_str());
             }
-            Task::StillInstalled(app) => {
-                ui.set_width(460.0);
-                ui.heading(format!("{} is still installed", app.name));
+            Task::StillInstalled { done, waiting } => {
+                ui.set_width(480.0);
+                match waiting.as_slice() {
+                    [one] => ui.heading(format!("{} is still installed", one.name)),
+                    many => ui.heading(format!("{} programs are still installed", many.len())),
+                };
                 ui.add_space(6.0);
-                ui.label("If the program's uninstaller window is still open, finish it there, then click \"Check again\". If you cancelled it, click \"Stop\".");
+                if waiting.len() > 1 {
+                    for a in waiting.iter() {
+                        ui.label(format!("•  {}", a.name));
+                    }
+                }
+                ui.label("If an uninstaller window is still open, finish it there, then click \"Check again\". If you cancelled it, carry on without it.");
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if primary_button(ui, "Check again").clicked() {
-                        actions.push(Action::CheckAgain(app.clone()));
+                        actions.push(Action::CheckAgain);
                     }
-                    if ui.button("Scan anyway").on_hover_text("Files the program still uses could be removed.").clicked() {
-                        actions.push(Action::ScanAnyway(app.clone()));
+                    let without = if done.is_empty() { "Stop" } else { "Continue without them" };
+                    if ui.button(without).clicked() {
+                        actions.push(Action::ContinueWithoutWaiting);
                     }
-                    if ui.button("Stop").clicked() {
-                        actions.push(Action::CloseTask);
-                        actions.push(Action::Refresh);
+                    if ui.button("Scan anyway").on_hover_text("Files the programs still use could be removed.").clicked() {
+                        actions.push(Action::ScanAnyway);
                     }
                 });
             }
-            Task::Review { app, items, selected, can_remove } => {
+            Task::Review { title, items, selected, can_remove, show_owner, .. } => {
                 ui.set_width(880.0);
-                ui.heading(format!("Leftovers of {}", app.name));
+                ui.heading(title.as_str());
+                for n in notes.iter() {
+                    ui.colored_label(confidence_color(Confidence::Medium), n.as_str());
+                }
                 if *can_remove {
                     ui.label("Ticked items will be removed (after a backup). Low-confidence items are loose matches: check them before ticking.");
                 } else {
@@ -1001,20 +1327,30 @@ impl FerroApp {
                     });
                 }
                 let can = *can_remove;
-                TableBuilder::new(ui)
-            .id_salt("leftovers")
+                let owner = *show_owner;
+                let mut table = TableBuilder::new(ui)
+                    .id_salt("leftovers")
                     .striped(true)
                     .cell_layout(Layout::left_to_right(Align::Center))
-                    .column(Column::exact(26.0))
+                    .column(Column::exact(26.0));
+                if owner {
+                    table = table.column(Column::exact(150.0).clip(true));
+                }
+                table
                     .column(Column::exact(70.0))
                     .column(Column::exact(70.0))
                     .column(Column::exact(75.0))
                     .column(Column::remainder().clip(true))
                     .max_scroll_height(380.0)
                     .header(22.0, |mut row| {
-                        for h in ["", "Match", "Type", "Size", "Location"] {
+                        let headers: &[&str] = if owner {
+                            &["", "Program", "Match", "Type", "Size", "Location"]
+                        } else {
+                            &["", "Match", "Type", "Size", "Location"]
+                        };
+                        for h in headers {
                             row.col(|ui| {
-                                ui.label(RichText::new(h).strong());
+                                ui.label(RichText::new(*h).strong());
                             });
                         }
                     })
@@ -1025,6 +1361,11 @@ impl FerroApp {
                             row.col(|ui| {
                                 ui.add_enabled(can, egui::Checkbox::without_text(&mut selected[i]));
                             });
+                            if owner {
+                                row.col(|ui| {
+                                    ui.add(egui::Label::new(l.owner.as_deref().unwrap_or("")).truncate());
+                                });
+                            }
                             row.col(|ui| {
                                 ui.label(RichText::new(l.confidence.to_string()).color(confidence_color(l.confidence)).strong());
                             });
@@ -1103,6 +1444,42 @@ impl FerroApp {
                     }
                 });
             }
+            Task::PickIntro => {
+                ui.set_width(460.0);
+                ui.heading("Pick a program by its window");
+                ui.add_space(6.0);
+                ui.label("Click Start, then click any window of the program you want to remove. Ferrosweep gets out of the way until you click, then finds which installed program that window belongs to.");
+                ui.label("Press Esc to cancel.");
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "Start").clicked() {
+                        actions.push(Action::StartPick);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        actions.push(Action::CloseTask);
+                    }
+                });
+            }
+            Task::Picked { app, exe } => {
+                ui.set_width(480.0);
+                ui.heading(app.name.as_str());
+                ui.label(RichText::new(format!("That window belongs to {}", exe.display())).weak());
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "Uninstall…").clicked() {
+                        actions.push(Action::AskUninstall(vec![(**app).clone()]));
+                    }
+                    if ui.button("Forced uninstall").clicked() {
+                        actions.push(Action::Forced((**app).clone()));
+                    }
+                    if ui.button("Scan leftovers only").clicked() {
+                        actions.push(Action::ScanOnly((**app).clone()));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        actions.push(Action::CloseTask);
+                    }
+                });
+            }
             Task::ConfirmDeleteBackup(m) => {
                 ui.set_width(420.0);
                 ui.heading("Delete this backup?");
@@ -1118,6 +1495,9 @@ impl FerroApp {
                 });
             }
         });
+        if closable && response.should_close() {
+            actions.push(Action::CloseTask);
+        }
     }
 }
 

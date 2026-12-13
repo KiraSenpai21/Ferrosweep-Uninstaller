@@ -290,6 +290,7 @@ mod tests {
                 confidence: Confidence::High,
                 reason: String::new(),
                 size: None,
+                owner: None,
             },
             Leftover {
                 target: Target::Path {
@@ -299,6 +300,7 @@ mod tests {
                 confidence: Confidence::High,
                 reason: String::new(),
                 size: None,
+                owner: None,
             },
         ];
         let report = remove("Widgetron 1.0", &items).unwrap();
