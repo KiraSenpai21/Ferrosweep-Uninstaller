@@ -184,6 +184,9 @@ impl fmt::Display for Target {
         match self {
             Target::Path { path, .. } => write!(f, "{}", path.display()),
             Target::RegKey(k) => write!(f, "{k}"),
+            Target::RegValue { key, value } if value.is_empty() => {
+                write!(f, "{key}  [value: (default)]")
+            }
             Target::RegValue { key, value } => write!(f, "{key}  [value: {value}]"),
             Target::Service { name, key } => write!(f, "{name}  ({key})"),
             Target::ScheduledTask { path } => write!(f, "{path}"),

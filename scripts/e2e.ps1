@@ -98,7 +98,8 @@ Check (-not (Test-Path $gizmo)) 'second program folder removed'
 Check (-not (Test-Path $gizmoData)) 'second program data removed'
 Check (Test-Path "$unrelated\keep.txt") 'unrelated data untouched'
 Check (-not (RegExists "$classes\Widgetron.Document")) 'file type removed'
-Check (-not (RegExists "$classes\.wgt" '')) '.wgt link to the file type removed'
+# Only the link (the default value) goes; the .wgt key itself is kept.
+Check ($null -eq (Get-ItemProperty -LiteralPath 'HKCU:\Software\Classes\.wgt' -ErrorAction SilentlyContinue).'(default)') '.wgt link to the file type removed'
 Check (-not (RegExists "$classes\.txt\OpenWithProgids" 'Widgetron.Document')) '"Open with" entry for .txt removed'
 Check (RegExists "$classes\.txt") '.txt key itself kept'
 Check (-not (RegExists "$classes\CLSID\$clsid")) 'COM component removed'
@@ -120,6 +121,7 @@ Check ($null -ne (Get-ItemProperty $runKey -Name WidgetronTray -ErrorAction Sile
 Check (Test-Path "$gizmoData\cache.bin") 'second program data restored'
 Check (RegExists "$classes\Widgetron.Document\shell\open\command") 'file type restored'
 Check (RegExists "$classes\.txt\OpenWithProgids" 'Widgetron.Document') '"Open with" entry restored'
+Check ((Get-ItemProperty -LiteralPath 'HKCU:\Software\Classes\.wgt').'(default)' -eq 'Widgetron.Document') '.wgt link restored'
 Check (RegExists "$classes\CLSID\$clsid\InprocServer32") 'COM component restored'
 Check (RegExists "$classes\*\shellex\ContextMenuHandlers\Widgetron") 'right-click handler restored'
 # A restored service is back in the registry; Windows loads it at the next restart.
