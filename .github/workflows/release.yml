@@ -1,0 +1,40 @@
+name: Release
+
+# When a release is published on GitHub, build Ferrosweep on Windows, test
+# it, and attach the zip (plus its SHA-256 checksum) to that release.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+      - run: cargo build --release
+      - name: End-to-end test of the release build
+        shell: pwsh
+        run: ./scripts/e2e.ps1 -Exe target/release/ferrosweep.exe
+      - name: Package
+        shell: pwsh
+        run: |
+          $dir = "Ferrosweep-$env:TAG-windows-x64"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item target/release/ferrosweep-gui.exe, target/release/ferrosweep.exe, README.md, LICENSE $dir
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+          $hash = (Get-FileHash "$dir.zip" -Algorithm SHA256).Hash.ToLower()
+          Set-Content "$dir.zip.sha256" "$hash  $dir.zip"
+      - name: Attach to the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = "Ferrosweep-$env:TAG-windows-x64"
+          gh release upload $env:TAG "$dir.zip" "$dir.zip.sha256" --repo $env:GITHUB_REPOSITORY

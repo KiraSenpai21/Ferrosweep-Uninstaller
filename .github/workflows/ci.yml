@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+
+  windows-end-to-end:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - name: Uninstall a fake app, then restore it
+        shell: pwsh
+        run: ./scripts/e2e.ps1 -Exe target/release/ferrosweep.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ferrosweep-windows-x64
+          path: |
+            target/release/ferrosweep.exe
+            target/release/ferrosweep-gui.exe
