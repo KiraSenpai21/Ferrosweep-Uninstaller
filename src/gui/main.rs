@@ -11,6 +11,9 @@ mod backend;
 
 use std::sync::Arc;
 
+/// The app icon (256 px), used for the window and the top bar.
+pub const ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
+
 /// Start a new copy of this program with administrator rights (UAC prompt).
 /// Returns true if it was started.
 pub fn restart_elevated() -> bool {
@@ -57,7 +60,10 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Ferrosweep")
             .with_inner_size([1180.0, 720.0])
-            .with_min_inner_size([820.0, 480.0]),
+            .with_min_inner_size([820.0, 480.0])
+            .with_icon(
+                eframe::icon_data::from_png_bytes(ICON_PNG).expect("embedded icon is a valid PNG"),
+            ),
         ..Default::default()
     };
     eframe::run_native(

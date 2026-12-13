@@ -120,6 +120,7 @@ pub struct FerroApp {
     backups_error: Option<String>,
     status: String,
     elevated: bool,
+    logo: Option<egui::TextureHandle>,
 }
 
 fn app_key(a: &InstalledApp) -> String {
@@ -206,6 +207,15 @@ impl FerroApp {
             backups_error: None,
             status: String::new(),
             elevated,
+            logo: eframe::icon_data::from_png_bytes(crate::ICON_PNG)
+                .ok()
+                .map(|icon| {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [icon.width as usize, icon.height as usize],
+                        &icon.rgba,
+                    );
+                    ctx.load_texture("logo", image, egui::TextureOptions::LINEAR)
+                }),
         };
         app.refresh(ctx);
         app
@@ -270,37 +280,37 @@ impl FerroApp {
                 self.loading = false;
                 self.apps_error = Some(e);
             }
-            Msg::Uninstalled { app, result } => {
-                match result {
-                    Ok(o) if o.command.is_none() => {
-                        self.status = format!(
-                            "{} has no uninstaller registered; removing its traces directly.",
-                            app.name
-                        );
+            Msg::Uninstalled { app, result } => match result {
+                Ok(o) if o.command.is_none() => {
+                    self.status = format!(
+                        "{} has no uninstaller registered; removing its traces directly.",
+                        app.name
+                    );
+                    self.start_scan(ctx, app, true);
+                }
+                Ok(o) => {
+                    self.status = format!(
+                        "Uninstaller of {} finished (exit code {}).",
+                        app.name,
+                        o.exit_code.map_or("unknown".into(), |c| c.to_string())
+                    );
+                    if o.gone {
                         self.start_scan(ctx, app, true);
+                    } else {
+                        self.task = Task::StillInstalled(app);
                     }
-                    Ok(o) => {
-                        self.status = format!(
-                            "Uninstaller of {} finished (exit code {}).",
-                            app.name,
-                            o.exit_code.map_or("unknown".into(), |c| c.to_string())
-                        );
-                        if o.gone {
-                            self.start_scan(ctx, app, true);
-                        } else {
-                            self.task = Task::StillInstalled(app);
-                        }
-                    }
-                    Err(e) => self.task = Task::Finished {
+                }
+                Err(e) => {
+                    self.task = Task::Finished {
                         title: "The uninstaller could not be started".into(),
                         lines: vec![
                             e,
                             "You can still remove the program's traces with \"Forced uninstall\"."
                                 .into(),
                         ],
-                    },
+                    }
                 }
-            }
+            },
             Msg::Scanned {
                 app,
                 items,
@@ -538,6 +548,9 @@ impl FerroApp {
     fn top_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
+            if let Some(logo) = &self.logo {
+                ui.image((logo.id(), egui::vec2(26.0, 26.0)));
+            }
             ui.label(RichText::new("Ferrosweep").size(20.0).strong().color(ACCENT));
             ui.add_space(16.0);
             for (page, label) in [(Page::Programs, "Programs"), (Page::Backups, "Backups")] {
