@@ -69,8 +69,9 @@ Start `ferrosweep.exe`. Programs installed for all users need
 administrator rights: if Ferrosweep was not started as administrator, the
 top bar offers **Restart as administrator**.
 
-- **Programs** lists everything installed. Search by name or publisher, sort
-  by clicking a column header, and select a program to see its details.
+- **Programs** lists everything installed, each with its own icon. Search by
+  name or publisher, sort by clicking a column header, and select a program
+  to see its details.
 - **Uninstall** (or double-click a program) runs its uninstaller, then shows
   the leftovers it found. Tick what to remove and click **Remove**.
 - **Several at once**: tick the boxes beside several programs, then click

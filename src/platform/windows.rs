@@ -1363,3 +1363,167 @@ pub fn set_startup_enabled(entry: &startup::Entry, enabled: bool) -> Result<()> 
         }
     }
 }
+
+// ------------------------------------------------------- program icons
+
+/// Turn an icon handle into RGBA pixels. Icons without an alpha channel
+/// (older ones) get their transparency from the icon's mask.
+fn icon_pixels(
+    hicon: windows_sys::Win32::UI::WindowsAndMessaging::HICON,
+) -> Option<crate::model::Icon> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+    // SAFETY: every structure is zeroed and sized as the API expects, the
+    // pixel buffers match the requested size, and every GDI object created
+    // here is released before returning.
+    unsafe {
+        let mut info: ICONINFO = std::mem::zeroed();
+        if GetIconInfo(hicon, &mut info) == 0 {
+            return None;
+        }
+        let release = |info: &ICONINFO| {
+            if !info.hbmColor.is_null() {
+                DeleteObject(info.hbmColor);
+            }
+            if !info.hbmMask.is_null() {
+                DeleteObject(info.hbmMask);
+            }
+        };
+        if info.hbmColor.is_null() {
+            // Black-and-white icon: not worth showing.
+            release(&info);
+            return None;
+        }
+        let mut bm: BITMAP = std::mem::zeroed();
+        GetObjectW(
+            info.hbmColor,
+            std::mem::size_of::<BITMAP>() as i32,
+            (&mut bm as *mut BITMAP).cast(),
+        );
+        let (w, h) = (bm.bmWidth, bm.bmHeight);
+        if w <= 0 || h <= 0 || w > 256 || h > 256 {
+            release(&info);
+            return None;
+        }
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        let read = |bitmap: HBITMAP| -> Vec<u8> {
+            let mut bi: BITMAPINFO = std::mem::zeroed();
+            bi.bmiHeader = BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down rows
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..std::mem::zeroed()
+            };
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            GetDIBits(
+                dc,
+                bitmap,
+                0,
+                h as u32,
+                buf.as_mut_ptr().cast(),
+                &mut bi,
+                DIB_RGB_COLORS,
+            );
+            buf
+        };
+        let mut px = read(info.hbmColor);
+        if px.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+            // No alpha channel: the mask is white where the icon is transparent.
+            let mask = read(info.hbmMask);
+            for (p, m) in px
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(mask.as_chunks::<4>().0)
+            {
+                p[3] = if m[0] == 0 { 255 } else { 0 };
+            }
+        }
+        DeleteDC(dc);
+        release(&info);
+        for p in px.as_chunks_mut::<4>().0 {
+            p.swap(0, 2); // BGRA -> RGBA
+        }
+        Some(crate::model::Icon {
+            width: w as u32,
+            height: h as u32,
+            rgba: px,
+        })
+    }
+}
+
+/// Load the icon at `index` of a file (`.exe`, `.dll` or `.ico`).
+fn load_icon(path: &str, index: i32, size: u32) -> Option<crate::model::Icon> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, PrivateExtractIconsW, HICON};
+    if !Path::new(path).is_file() {
+        return None;
+    }
+    let wide: Vec<u16> = std::ffi::OsStr::new(path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hicon: HICON = std::ptr::null_mut();
+    let mut id = 0u32;
+    // SAFETY: `wide` is NUL-terminated; one icon handle is requested and
+    // destroyed after use.
+    unsafe {
+        let n = PrivateExtractIconsW(
+            wide.as_ptr(),
+            index,
+            size as i32,
+            size as i32,
+            &mut hicon,
+            &mut id,
+            1,
+            0,
+        );
+        if n == 0 || n == u32::MAX || hicon.is_null() {
+            return None;
+        }
+        let icon = icon_pixels(hicon);
+        DestroyIcon(hicon);
+        icon
+    }
+}
+
+/// The program's icon, from (in order) the icon it registered, Windows
+/// Installer's record of it, or an .exe named after it in its folder.
+pub fn app_icon(app: &InstalledApp, size: u32) -> Option<crate::model::Icon> {
+    let mut specs: Vec<String> = app.display_icon.iter().cloned().collect();
+    if let Some(packed) = winfmt::msi_packed_guid(&app.id) {
+        for (hive, base) in [
+            (Hive::LocalMachine, r"SOFTWARE\Classes\Installer\Products"),
+            (Hive::CurrentUser, r"SOFTWARE\Microsoft\Installer\Products"),
+        ] {
+            if let Ok(k) = open(&RegPath::new(hive, format!(r"{base}\{packed}"))) {
+                specs.extend(get_str(&k, "ProductIcon"));
+            }
+        }
+    }
+    for spec in &specs {
+        if let Some((path, index)) = winfmt::parse_icon_spec(spec) {
+            if let Some(icon) = load_icon(&path, index, size) {
+                return Some(icon);
+            }
+        }
+    }
+    let m = AppMatcher::new(app);
+    let dir = app.install_location.as_ref()?;
+    let exe = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                && p.file_stem()
+                    .is_some_and(|s| m.is_app_name(&s.to_string_lossy()))
+        })?;
+    load_icon(&exe.to_string_lossy(), 0, size)
+}

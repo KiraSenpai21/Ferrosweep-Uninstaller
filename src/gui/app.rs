@@ -6,10 +6,10 @@ use super::backend::{Backend, UninstallOutcome};
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense};
 use egui_extras::{Column, TableBuilder};
 use ferrosweep::backup::{Manifest, Report};
-use ferrosweep::model::{Confidence, Hive, InstalledApp, Leftover, RestorePoint, ScanLevel};
+use ferrosweep::model::{Confidence, Hive, Icon, InstalledApp, Leftover, RestorePoint, ScanLevel};
 use ferrosweep::ops::{find_app_for_exe, human_size};
 use ferrosweep::{cleaner, disk, startup};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -133,6 +133,7 @@ enum Msg {
     },
     CleanerFound(Vec<cleaner::Found>),
     Cleaned(cleaner::Cleaned),
+    Icons(Vec<(String, Icon)>),
 }
 
 /// User actions collected while drawing, applied afterwards.
@@ -219,6 +220,9 @@ pub struct FerroApp {
     cleaner_found: Vec<cleaner::Found>,
     cleaner_on: BTreeSet<String>,
     cleaner_loading: bool,
+    /// Program icons by program key, and which programs were asked for.
+    icons: HashMap<String, egui::TextureHandle>,
+    icons_requested: HashSet<String>,
 }
 
 fn app_key(a: &InstalledApp) -> String {
@@ -347,6 +351,8 @@ impl FerroApp {
             cleaner_found: Vec::new(),
             cleaner_on: BTreeSet::new(),
             cleaner_loading: false,
+            icons: HashMap::new(),
+            icons_requested: HashSet::new(),
         };
         app.refresh(ctx);
         app
@@ -480,6 +486,37 @@ impl FerroApp {
                 self.checked.retain(|k| keys.contains(k));
                 if self.selected.as_ref().is_some_and(|k| !keys.contains(k)) {
                     self.selected = None;
+                }
+                // Load the icons of programs not seen before, in the background.
+                let wanted: Vec<InstalledApp> = self
+                    .apps
+                    .iter()
+                    .filter(|a| self.icons_requested.insert(app_key(a)))
+                    .cloned()
+                    .collect();
+                if !wanted.is_empty() {
+                    self.spawn(ctx, move |b, _| {
+                        Msg::Icons(
+                            wanted
+                                .iter()
+                                .filter_map(|a| Some((app_key(a), b.app_icon(a)?)))
+                                .collect(),
+                        )
+                    });
+                }
+            }
+            Msg::Icons(list) => {
+                for (key, icon) in list {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [icon.width as usize, icon.height as usize],
+                        &icon.rgba,
+                    );
+                    let texture = ctx.load_texture(
+                        format!("icon:{key}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.icons.insert(key, texture);
                 }
             }
             Msg::Apps(Err(e)) => {
@@ -1106,7 +1143,10 @@ impl FerroApp {
             return;
         };
         ui.add_space(8.0);
-        ui.label(RichText::new(&app.name).size(18.0).strong());
+        ui.horizontal(|ui| {
+            app_badge(ui, self.icons.get(&app_key(&app)), &app.name, 32.0);
+            ui.add(egui::Label::new(RichText::new(&app.name).size(18.0).strong()).wrap());
+        });
         if let Some(p) = &app.publisher {
             ui.label(RichText::new(p).weak());
         }
@@ -1363,6 +1403,7 @@ impl FerroApp {
                         }
                     });
                     row.col(|ui| {
+                        app_badge(ui, self.icons.get(&key), &a.name, 18.0);
                         ui.add(egui::Label::new(&a.name).truncate().selectable(false));
                     });
                     row.col(|ui| {
@@ -2367,6 +2408,39 @@ fn draw_treemap<'a>(
             );
         }
     }
+}
+
+/// A program's icon, or (without one) its first letter on a coloured tile.
+fn app_badge(ui: &mut egui::Ui, icon: Option<&egui::TextureHandle>, name: &str, size: f32) {
+    if let Some(tex) = icon {
+        ui.add(egui::Image::new((tex.id(), egui::vec2(size, size))));
+        return;
+    }
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), Sense::hover());
+    let h = name
+        .bytes()
+        .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+    let colors = [
+        Color32::from_rgb(0x5B, 0x6E, 0x8C),
+        Color32::from_rgb(0x6A, 0x5A, 0x8E),
+        Color32::from_rgb(0x4E, 0x7D, 0x6B),
+        Color32::from_rgb(0x8C, 0x6A, 0x4E),
+    ];
+    ui.painter()
+        .rect_filled(rect, size * 0.22, colors[(h % 4) as usize]);
+    let letter = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        letter,
+        egui::FontId::proportional(size * 0.6),
+        Color32::WHITE,
+    );
 }
 
 /// Treemap colours: folders in muted blues, files by type, so big videos,

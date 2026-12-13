@@ -99,6 +99,10 @@ pub fn pick_window_program(_timeout: std::time::Duration) -> Result<Option<PathB
     bail!(UNSUPPORTED)
 }
 
+pub fn app_icon(_app: &InstalledApp, _size: u32) -> Option<crate::model::Icon> {
+    None
+}
+
 pub fn list_startup() -> Result<Vec<crate::startup::Entry>> {
     bail!(UNSUPPORTED)
 }

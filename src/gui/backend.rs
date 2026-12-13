@@ -4,7 +4,7 @@
 use anyhow::{bail, Context, Result};
 use ferrosweep::backup::{self, Entry, Manifest, Report};
 use ferrosweep::model::{
-    Confidence, Hive, InstalledApp, Leftover, RegPath, RestorePoint, ScanLevel, Target,
+    Confidence, Hive, Icon, InstalledApp, Leftover, RegPath, RestorePoint, ScanLevel, Target,
 };
 use ferrosweep::{cleaner, cmdline, disk, ops, platform, startup};
 use std::path::{Path, PathBuf};
@@ -36,6 +36,8 @@ pub trait Backend: Send + Sync + 'static {
     fn list_startup(&self) -> Result<Vec<startup::Entry>>;
     fn set_startup_enabled(&self, entry: &startup::Entry, enabled: bool) -> Result<()>;
     fn remove_startup(&self, entry: &startup::Entry) -> Result<Report>;
+    /// The program's icon, 32 × 32, if it has one.
+    fn app_icon(&self, app: &InstalledApp) -> Option<Icon>;
     /// Drives (or top folders) that can be scanned.
     fn disk_roots(&self) -> Vec<PathBuf>;
     fn scan_disk(&self, root: &Path, progress: &disk::Progress) -> disk::Node;
@@ -117,6 +119,10 @@ impl Backend for Real {
         platform::set_startup_enabled(entry, enabled)
     }
 
+    fn app_icon(&self, app: &InstalledApp) -> Option<Icon> {
+        platform::app_icon(app, 32)
+    }
+
     fn disk_roots(&self) -> Vec<PathBuf> {
         if cfg!(windows) {
             // Skip A: and B:, which can be slow to probe.
@@ -173,6 +179,53 @@ pub struct Demo {
     startup: Mutex<Vec<startup::Entry>>,
     /// Cleaner categories already cleaned in this demo session.
     cleaned: Mutex<Vec<String>>,
+}
+
+/// A made-up 32 × 32 icon for a demo program: a rounded square in a colour
+/// and with a shape picked from its name.
+fn demo_icon(name: &str) -> Icon {
+    let h = name.bytes().fold(2166136261u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(16777619)
+    });
+    let palette = [
+        [0xE0, 0x6C, 0x2C],
+        [0x3B, 0x7D, 0xC4],
+        [0x3F, 0xA3, 0x5B],
+        [0x8E, 0x5B, 0xB8],
+        [0xD8, 0xA2, 0x2A],
+        [0x2F, 0x9C, 0xA8],
+        [0xC0, 0x4F, 0x45],
+        [0x5B, 0x6E, 0x8C],
+    ];
+    let bg = palette[(h % palette.len() as u32) as usize];
+    let shape = (h / 8) % 4;
+    let size = 32u32;
+    let mut rgba = Vec::with_capacity((size * size * 4) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let (fx, fy) = (x as f32 - 15.5, y as f32 - 15.5);
+            // Rounded square with a 6 px corner radius.
+            let (qx, qy) = ((fx.abs() - 9.5).max(0.0), (fy.abs() - 9.5).max(0.0));
+            let inside = (qx * qx + qy * qy).sqrt() <= 6.0;
+            let mark = match shape {
+                0 => (fx * fx + fy * fy).sqrt() < 7.0,
+                1 => fx.abs() + fy.abs() < 8.5,
+                2 => {
+                    let r = (fx * fx + fy * fy).sqrt();
+                    (4.5..8.0).contains(&r)
+                }
+                _ => fx.abs() < 7.5 && fy.abs() < 2.5 || fy.abs() < 7.5 && fx.abs() < 2.5,
+            };
+            let c = if mark { [0xFF, 0xFF, 0xFF] } else { bg };
+            rgba.extend_from_slice(&c);
+            rgba.push(if inside { 0xFF } else { 0 });
+        }
+    }
+    Icon {
+        width: size,
+        height: size,
+        rgba,
+    }
 }
 
 /// A made-up drive for the demo: folders and files with plausible sizes.
@@ -677,6 +730,14 @@ impl Backend for Demo {
             std::thread::sleep(Duration::from_millis(60));
         }
         tree
+    }
+
+    fn app_icon(&self, app: &InstalledApp) -> Option<Icon> {
+        // A couple of programs have none, to show the letter badge.
+        if app.name.starts_with('Q') || app.name.starts_with("Microsoft") {
+            return None;
+        }
+        Some(demo_icon(&app.name))
     }
 
     fn move_to_trash(&self, _path: &Path) -> Result<()> {

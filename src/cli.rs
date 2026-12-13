@@ -469,6 +469,13 @@ fn cmd_info(query: &str) -> Result<()> {
     if let Some(k) = &app.registry_key {
         println!("Registry entry:   {k}");
     }
+    match platform::app_icon(&app, 32) {
+        Some(icon) => {
+            let visible = icon.rgba.chunks(4).filter(|p| p[3] > 0).count();
+            println!("Icon:             {} x {} pixels, {visible} visible", icon.width, icon.height);
+        }
+        None => println!("Icon:             -"),
+    }
     println!("Uninstall string: {}", opt(&app.uninstall_string));
     if let Some(c) = cmdline::uninstall_command(&app, false) {
         println!("Will run:         \"{}\" {}", c.program, c.args);

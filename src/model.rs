@@ -122,6 +122,15 @@ impl fmt::Display for Confidence {
     }
 }
 
+/// A small picture (a program's icon): `width` × `height` pixels, four
+/// bytes each (red, green, blue, alpha), row by row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Icon {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
 /// What happened when asked for a System Restore point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestorePoint {
