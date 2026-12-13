@@ -2,7 +2,7 @@
 //! the backups page. Slow work runs on background threads and reports back
 //! through a channel.
 
-use crate::backend::{Backend, UninstallOutcome};
+use super::backend::{Backend, UninstallOutcome};
 use eframe::egui::{self, Align, Color32, Layout, RichText, Sense};
 use egui_extras::{Column, TableBuilder};
 use ferrosweep::backup::{Manifest, Report};
@@ -323,7 +323,7 @@ impl FerroApp {
             backups_error: None,
             status: String::new(),
             elevated,
-            logo: eframe::icon_data::from_png_bytes(crate::ICON_PNG)
+            logo: eframe::icon_data::from_png_bytes(super::ICON_PNG)
                 .ok()
                 .map(|icon| {
                     let image = egui::ColorImage::from_rgba_unmultiplied(
@@ -889,7 +889,7 @@ impl FerroApp {
             }
             Action::OpenFolder(p) => open_folder(&p),
             Action::Elevate => {
-                if crate::restart_elevated() {
+                if super::restart_elevated() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 } else {
                     self.status = "Could not restart as administrator.".into();

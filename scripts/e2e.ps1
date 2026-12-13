@@ -79,6 +79,10 @@ Set-ItemProperty $gizmoKey InstallLocation $gizmo
 $gizmoReg = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Gizmotron'
 Set-ItemProperty $gizmoKey UninstallString "cmd.exe /c rmdir /s /q `"$gizmo\app`" && reg delete `"$gizmoReg`" /f"
 
+# --- one program: commands work from the same .exe that opens the window
+$version = & $Exe --version | Out-String
+Check ($LASTEXITCODE -eq 0 -and $version -match 'ferrosweep \d') "commands run from the single exe ($($version.Trim()))"
+
 # --- listing and scanning
 $list = & $Exe list widgetron | Out-String
 Write-Host $list
@@ -113,7 +117,8 @@ Check ($null -eq (Get-NetFirewallRule -Name 'FerrosweepTestRule' -ErrorAction Si
 # --- restore
 $id = [regex]::Match($out, 'ferrosweep restore (\S+)').Groups[1].Value
 Check ($id -ne '') "backup id reported ($id)"
-& $Exe restore $id
+# Ferrosweep is a window program; capturing its output makes PowerShell wait.
+& $Exe restore $id | Out-String | Write-Host
 Check ($LASTEXITCODE -eq 0) 'restore succeeded'
 Check (Test-Path "$appdata\Widgetron\settings.ini") 'AppData folder restored'
 Check ((Get-ItemProperty $settings).Theme -eq 'dark') 'settings key restored'

@@ -25,13 +25,9 @@ gui = ["dep:eframe", "dep:egui_extras"]
 name = "ferrosweep"
 path = "src/main.rs"
 
-[[bin]]
-name = "ferrosweep-gui"
-path = "src/gui/main.rs"
-required-features = ["gui"]
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_System_Console", "Win32_Graphics_Gdi"] }
 winreg = "0.55"
 
 [profile.release]

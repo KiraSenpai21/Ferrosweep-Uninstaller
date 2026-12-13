@@ -1,6 +1,6 @@
 //! Ferrosweep: uninstall Windows programs and clean up what they leave
-//! behind. Shared by the command-line (`ferrosweep`) and graphical
-//! (`ferrosweep-gui`) programs.
+//! behind. Shared by the command-line and graphical sides of the
+//! `ferrosweep` program.
 
 pub mod backup;
 pub mod cleaner;

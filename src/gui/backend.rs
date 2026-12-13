@@ -1,5 +1,5 @@
 //! What the GUI talks to: the real system, or a demo with sample data
-//! (`ferrosweep-gui --demo`) for trying the interface anywhere.
+//! (`ferrosweep --demo`) for trying the interface anywhere.
 
 use anyhow::{bail, Context, Result};
 use ferrosweep::backup::{self, Entry, Manifest, Report};

@@ -14,8 +14,9 @@ temporary files and caches in one click).
 
 ![Ferrosweep reviewing the leftovers of an uninstalled program](docs/screenshot.png)
 
-Ferrosweep comes as a windowed app (`ferrosweep-gui.exe`) and a
-command-line tool (`ferrosweep.exe`) for scripting.
+Ferrosweep is a single program, `ferrosweep.exe`: double-click it to open
+the app, or give it a command in a terminal (`ferrosweep uninstall …`) for
+scripting.
 
 ## Features
 
@@ -64,7 +65,7 @@ command-line tool (`ferrosweep.exe`) for scripting.
 
 ## Using the app
 
-Start `ferrosweep-gui.exe`. Programs installed for all users need
+Start `ferrosweep.exe`. Programs installed for all users need
 administrator rights: if Ferrosweep was not started as administrator, the
 top bar offers **Restart as administrator**.
 
@@ -98,12 +99,20 @@ top bar offers **Restart as administrator**.
 - **Backups** lists every cleanup; **Restore** undoes one.
 
 To look around the interface without touching your system (on any OS), run
-`ferrosweep-gui --demo`: it shows sample programs and changes nothing.
+`ferrosweep --demo`: it shows sample programs and changes nothing.
 
 ## Command line
 
-Run from an **administrator** terminal to remove programs installed for all
-users.
+The same `ferrosweep.exe` works in a terminal when you give it a command.
+Run it from an **administrator** terminal to remove programs installed for
+all users.
+
+Because the same file is also a windowed app, Windows treats it as one: in
+`cmd` the prompt comes back straight away and the output follows it, and
+questions such as `[y/N]` can't be answered reliably. For scripts and
+anything that asks, use `--yes` (or `--dry-run` to only look), or run it as
+`start /wait ferrosweep …` in `cmd`. In PowerShell, capture the output
+(`ferrosweep list | Out-String`) to make PowerShell wait for it.
 
 ```text
 ferrosweep list [FILTER] [--all] [--json]   list installed programs
@@ -256,9 +265,9 @@ frees the space), which is why everything is measured and confirmed first.
 cargo build --release
 ```
 
-This builds `target/release/ferrosweep-gui.exe` (the app) and
-`target/release/ferrosweep.exe` (the command-line tool). To build only the
-command-line tool, without the GUI dependencies, add `--no-default-features`.
+This builds `target/release/ferrosweep.exe`. To build only the
+command-line tool, without the GUI dependencies, add `--no-default-features`
+(the result is then a regular console program).
 To cross-compile from
 Linux, install MinGW (`gcc-mingw-w64-x86-64`) and run:
 

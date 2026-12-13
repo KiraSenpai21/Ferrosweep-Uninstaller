@@ -1,10 +1,7 @@
 //! Ferrosweep graphical interface.
 //!
-//! `ferrosweep-gui --demo` shows sample data and changes nothing, so the
+//! `ferrosweep --demo` shows sample data and changes nothing, so the
 //! interface can be tried on any system.
-
-// No console window behind the GUI in release builds.
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
 mod backend;
@@ -49,8 +46,8 @@ pub fn restart_elevated() -> bool {
     }
 }
 
-fn main() -> eframe::Result {
-    let demo = std::env::args().skip(1).any(|a| a == "--demo");
+/// Open the Ferrosweep window. With `demo`, it shows sample data.
+pub fn run(demo: bool) -> eframe::Result {
     let backend: Arc<dyn backend::Backend> = if demo {
         Arc::new(backend::Demo::new())
     } else {
