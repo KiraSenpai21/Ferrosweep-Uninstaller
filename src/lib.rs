@@ -3,7 +3,9 @@
 //! (`ferrosweep-gui`) programs.
 
 pub mod backup;
+pub mod cleaner;
 pub mod cmdline;
+pub mod disk;
 pub mod leftovers;
 pub mod matcher;
 pub mod model;

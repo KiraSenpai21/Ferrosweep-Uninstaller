@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 use ferrosweep::matcher::AppMatcher;
 use ferrosweep::model::{Confidence, Hive, InstalledApp, Leftover, RestorePoint, ScanLevel};
 use ferrosweep::ops::{find_leftovers, find_leftovers_many, human_size, installed_apps};
-use ferrosweep::{backup, cmdline, leftovers, platform, startup};
+use ferrosweep::{backup, cleaner, cmdline, disk, leftovers, platform, startup};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -82,6 +82,32 @@ enum Cmd {
     Startup {
         #[command(subcommand)]
         action: Option<StartupCmd>,
+    },
+    /// Show what takes up space on a drive or in a folder.
+    Disk {
+        /// Folder or drive to scan (default: the system drive).
+        path: Option<PathBuf>,
+        /// How many levels of folders to show.
+        #[arg(long, default_value_t = 1)]
+        depth: usize,
+        /// How many items to show per folder.
+        #[arg(long, default_value_t = 15)]
+        top: usize,
+    },
+    /// Delete temporary files, caches and other junk.
+    Clean {
+        /// Categories to clean, by id (default: the recommended ones).
+        #[arg(long, value_delimiter = ',')]
+        only: Vec<String>,
+        /// Clean every category, including browser caches and the Recycle Bin.
+        #[arg(long)]
+        all: bool,
+        /// Only show what would be freed.
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not ask.
+        #[arg(short, long)]
+        yes: bool,
     },
     /// List backups of removed leftovers.
     Backups,
@@ -165,6 +191,13 @@ fn run(cli: Cli) -> Result<()> {
             opts,
         } => cmd_force(&name, publisher.as_deref(), path, &opts),
         Cmd::Startup { action } => cmd_startup(action.unwrap_or(StartupCmd::List { json: false })),
+        Cmd::Disk { path, depth, top } => cmd_disk(path, depth, top),
+        Cmd::Clean {
+            only,
+            all,
+            dry_run,
+            yes,
+        } => cmd_clean(&only, all, dry_run, yes),
         Cmd::Backups => cmd_backups(),
         Cmd::Restore { id } => cmd_restore(&id),
         Cmd::DeleteBackup { id } => {
@@ -711,6 +744,118 @@ fn cmd_startup(action: StartupCmd) -> Result<()> {
                 println!("A backup was kept. To undo: ferrosweep restore {id}");
             }
         }
+    }
+    Ok(())
+}
+
+fn default_scan_root() -> PathBuf {
+    match std::env::var_os("SystemDrive") {
+        Some(d) => PathBuf::from(format!("{}\\", d.to_string_lossy())),
+        None => PathBuf::from("/"),
+    }
+}
+
+fn print_disk_node(node: &disk::Node, total: u64, depth: usize, top: usize, indent: usize) {
+    for child in node.children.iter().take(top) {
+        let pct = if total > 0 {
+            child.size as f64 * 100.0 / total as f64
+        } else {
+            0.0
+        };
+        let bar = "#".repeat((pct / 5.0).round() as usize);
+        let mark = match child.kind {
+            disk::Kind::Folder => "/",
+            disk::Kind::Unreadable => " (no access)",
+            _ => "",
+        };
+        println!(
+            "{:>10} {pct:5.1}% {bar:<20} {}{}{mark}",
+            human_size(child.size),
+            "  ".repeat(indent),
+            child.name
+        );
+        if depth > 1 && child.kind == disk::Kind::Folder {
+            print_disk_node(child, total, depth - 1, top, indent + 1);
+        }
+    }
+    if node.children.len() > top {
+        println!(
+            "{:>10}        {}… {} more",
+            "",
+            "  ".repeat(indent),
+            node.children.len() - top
+        );
+    }
+}
+
+fn cmd_disk(path: Option<PathBuf>, depth: usize, top: usize) -> Result<()> {
+    let root = path.unwrap_or_else(default_scan_root);
+    println!("Scanning {}…", root.display());
+    let start = Instant::now();
+    let progress = disk::Progress::default();
+    let tree = disk::scan(&root, &progress);
+    println!(
+        "{} in {} files ({:.1?}).\n",
+        human_size(tree.size),
+        tree.files,
+        start.elapsed()
+    );
+    print_disk_node(&tree, tree.size, depth.max(1), top.max(1), 0);
+    Ok(())
+}
+
+fn cmd_clean(only: &[String], all: bool, dry_run: bool, yes: bool) -> Result<()> {
+    let cats = cleaner::categories();
+    for id in only {
+        if !cats.iter().any(|c| c.id == id) {
+            let ids: Vec<&str> = cats.iter().map(|c| c.id).collect();
+            bail!("unknown category {id:?}; choose from {}", ids.join(", "));
+        }
+    }
+    let chosen = |c: &cleaner::Category| {
+        all || (only.is_empty() && c.default_on) || only.iter().any(|o| o == c.id)
+    };
+    println!("Looking for junk…\n");
+    let mut total = 0;
+    for c in &cats {
+        let found = cleaner::measure(c);
+        let pick = chosen(c);
+        if pick {
+            total += found.bytes;
+        }
+        println!(
+            "[{}] {:<34} {:>10}  {:>7} files   ({})",
+            if pick { "x" } else { " " },
+            c.name,
+            human_size(found.bytes),
+            found.files,
+            c.id
+        );
+    }
+    println!("\nSelected: {} can be freed.", human_size(total));
+    if dry_run || total == 0 {
+        if total == 0 {
+            println!("Nothing to clean.");
+        }
+        return Ok(());
+    }
+    if !yes && !confirm("Delete these files for good?")? {
+        println!("Cancelled.");
+        return Ok(());
+    }
+    let mut freed = cleaner::Cleaned::default();
+    for c in cats.iter().filter(|c| chosen(c)) {
+        let done = cleaner::clean(c);
+        freed.bytes += done.bytes;
+        freed.files += done.files;
+        freed.skipped += done.skipped;
+    }
+    println!("Freed {} ({} files).", human_size(freed.bytes), freed.files);
+    if freed.skipped > 0 {
+        println!(
+            "{} files were in use or protected and were left alone.",
+            freed.skipped
+        );
     }
     Ok(())
 }
