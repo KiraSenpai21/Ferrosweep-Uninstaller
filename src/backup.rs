@@ -165,7 +165,7 @@ impl Session {
                     stored,
                 });
             }
-            Target::RegKey(key) | Target::RegValue { key, .. } => {
+            Target::RegKey(key) | Target::RegValue { key, .. } | Target::Service { key, .. } => {
                 let reg_file = PathBuf::from(format!("{n:04}.reg"));
                 platform::export_registry(key, &self.dir.join(&reg_file))?;
                 self.manifest.entries.push(Entry::Registry {
@@ -175,6 +175,9 @@ impl Session {
                 self.save()?;
                 match &l.target {
                     Target::RegValue { key, value } => platform::delete_registry_value(key, value)?,
+                    // Restoring a service brings its registration back; Windows
+                    // picks it up at the next restart.
+                    Target::Service { name, key } => platform::delete_service(name, key)?,
                     _ => platform::delete_registry_key(key)?,
                 }
             }

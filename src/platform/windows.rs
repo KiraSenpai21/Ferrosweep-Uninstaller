@@ -1,10 +1,11 @@
 //! Windows: registry access, uninstaller launching and scan locations.
 
 use crate::cmdline::{self, Command};
-use crate::leftovers::{path_within, ScanRoot};
+use crate::leftovers::{self, path_within, ScanRoot};
 use crate::matcher::{AppMatcher, MatchStrength};
 use crate::model::{Confidence, Hive, InstalledApp, Leftover, RegPath, RestorePoint, Target};
 use anyhow::{bail, Context, Result};
+use std::collections::HashSet;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use winreg::enums::*;
@@ -279,12 +280,7 @@ fn scan_publisher_key(
 }
 
 fn points_into(data: &str, dir: Option<&Path>) -> bool {
-    let Some(dir) = dir else { return false };
-    let dir = dir.to_string_lossy().trim_end_matches('\\').to_lowercase();
-    dir.len() > 3
-        && cmdline::expand_env(data)
-            .to_lowercase()
-            .contains(&format!("{dir}\\"))
+    dir.is_some_and(|d| leftovers::refers_to(data, d))
 }
 
 /// `App Paths` registrations and `Applications\<exe>` entries.
@@ -378,7 +374,386 @@ pub fn scan_registry(
     scan_software(m, &mut out);
     scan_exe_registrations(m, install_dir, &mut out);
     scan_autostart(m, install_dir, &mut out);
+    // These three each walk thousands of keys, so they run side by side.
+    std::thread::scope(|s| {
+        let types = s.spawn(|| scan_file_types(m, install_dir));
+        let com = s.spawn(|| scan_com_and_shell(m, install_dir));
+        let services = s.spawn(|| scan_services(m, install_dir));
+        for h in [types, com, services] {
+            out.extend(h.join().unwrap_or_default());
+        }
+    });
     out
+}
+
+// ------------------------------------------------- file associations
+
+/// Keys under `Classes` that are Windows' own, never a program's file type.
+const SPECIAL_CLASSES: &[&str] = &[
+    "*",
+    "clsid",
+    "interface",
+    "typelib",
+    "appid",
+    "applications",
+    "directory",
+    "folder",
+    "drive",
+    "allfilesystemobjects",
+    "systemfileassociations",
+    "wow6432node",
+    "mime",
+    "unknown",
+    "exefile",
+    "dllfile",
+    "lnkfile",
+    "batfile",
+    "cmdfile",
+    "comfile",
+    "inifile",
+    "regfile",
+    "txtfile",
+    "htmlfile",
+    "http",
+    "https",
+    "mailto",
+    "ms-settings",
+    "network",
+    "printers",
+    "local settings",
+    "media type",
+    "protocols",
+    "component categories",
+    "installer",
+    "msi.package",
+    "msi.patch",
+    "drivefile",
+    "desktopbackground",
+    "launchinfo",
+    "kindmap",
+];
+
+const CLASSES: &str = r"SOFTWARE\Classes";
+
+/// Default value of a subkey, if it exists.
+fn sub_default(k: &RegKey, path: &str) -> Option<String> {
+    k.open_subkey_with_flags(path, KEY_READ | KEY_WOW64_64KEY)
+        .ok()
+        .and_then(|s| get_str(&s, ""))
+}
+
+/// "C:\\x\\y.exe,0" -> "C:\\x\\y.exe" (icon paths carry a resource index).
+fn strip_icon_index(icon: &str) -> &str {
+    match icon.rsplit_once(',') {
+        Some((path, idx))
+            if idx
+                .trim()
+                .trim_start_matches('-')
+                .chars()
+                .all(|c| c.is_ascii_digit()) =>
+        {
+            path
+        }
+        _ => icon,
+    }
+}
+
+/// True if `command` runs a file that exists outside the app's folder, i.e.
+/// it belongs to something else that is still there. Unclear commands
+/// count as in use, to stay on the safe side.
+fn runs_something_else(command: &str, dir: Option<&Path>) -> bool {
+    let root = std::env::var("SystemRoot").ok();
+    match cmdline::target_file(strip_icon_index(command.trim()).trim(), root.as_deref()) {
+        Some(file) => Path::new(&file).exists() && !points_into(&file, dir),
+        None => true,
+    }
+}
+
+/// File types (ProgIDs) registered by the app, and the extensions that
+/// point to them.
+fn scan_file_types(m: &AppMatcher, install_dir: Option<&Path>) -> Vec<Leftover> {
+    let mut out = Vec::new();
+    let mut progids: HashSet<String> = HashSet::new();
+    let mut extensions: Vec<(RegPath, RegKey, Vec<String>)> = Vec::new();
+    for hive in [Hive::CurrentUser, Hive::LocalMachine] {
+        let classes = RegPath::new(hive, CLASSES);
+        let Ok(ck) = open(&classes) else { continue };
+        let names: Vec<String> = ck.enum_keys().flatten().collect();
+        for name in names
+            .iter()
+            .filter(|n| !n.starts_with('.') && !n.starts_with('{'))
+        {
+            if SPECIAL_CLASSES.contains(&name.to_ascii_lowercase().as_str()) {
+                continue;
+            }
+            let command = sub_default(&ck, &format!(r"{name}\shell\open\command"));
+            let icon = sub_default(&ck, &format!(r"{name}\DefaultIcon"));
+            let values = [command.as_deref(), icon.as_deref()];
+            let (confidence, reason) =
+                if values.iter().flatten().any(|v| points_into(v, install_dir)) {
+                    (Confidence::High, "file type that opens with the app")
+                } else if (m.is_app_name(name.split('.').next().unwrap_or(name))
+                    || m.is_app_name(name))
+                    && !values
+                        .iter()
+                        .flatten()
+                        .any(|v| runs_something_else(v, install_dir))
+                {
+                    (Confidence::Medium, "file type named after the app")
+                } else {
+                    continue;
+                };
+            progids.insert(name.to_ascii_lowercase());
+            out.push(key_leftover(classes.join(name), confidence, reason));
+        }
+        extensions.push((classes, ck, names));
+    }
+    if progids.is_empty() {
+        return out;
+    }
+    // Extensions are never removed (other programs may use them); only
+    // their links to the app's file types are.
+    for (classes, ck, names) in &extensions {
+        for ext in names.iter().filter(|n| n.starts_with('.')) {
+            let Ok(ek) = ck.open_subkey_with_flags(ext, KEY_READ | KEY_WOW64_64KEY) else {
+                continue;
+            };
+            if get_str(&ek, "").is_some_and(|d| progids.contains(&d.to_ascii_lowercase())) {
+                out.push(Leftover {
+                    target: Target::RegValue {
+                        key: classes.join(ext),
+                        value: String::new(),
+                    },
+                    confidence: Confidence::Medium,
+                    reason: format!("makes {ext} files open with the app"),
+                    size: None,
+                    owner: None,
+                });
+            }
+            let Ok(owp) = ek.open_subkey_with_flags("OpenWithProgids", KEY_READ | KEY_WOW64_64KEY)
+            else {
+                continue;
+            };
+            for (value, _) in owp.enum_values().flatten() {
+                if progids.contains(&value.to_ascii_lowercase()) {
+                    out.push(Leftover {
+                        target: Target::RegValue {
+                            key: classes.join(&format!(r"{ext}\OpenWithProgids")),
+                            value,
+                        },
+                        confidence: Confidence::High,
+                        reason: format!("offers the app in \"Open with\" for {ext} files"),
+                        size: None,
+                        owner: None,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Where Explorer looks for shell extension handlers.
+const HANDLER_PARENTS: &[&str] = &[
+    "*",
+    "Directory",
+    r"Directory\Background",
+    "Folder",
+    "Drive",
+    "AllFilesystemObjects",
+];
+const HANDLER_KINDS: &[&str] = &[
+    "ContextMenuHandlers",
+    "DragDropHandlers",
+    "PropertySheetHandlers",
+    "CopyHookHandlers",
+];
+
+fn clsid_exists(clsid: &str) -> bool {
+    [Hive::LocalMachine, Hive::CurrentUser]
+        .into_iter()
+        .any(|h| {
+            open(&RegPath::new(h, format!(r"{CLASSES}\CLSID\{clsid}"))).is_ok()
+                || open(&RegPath::new(
+                    h,
+                    format!(r"SOFTWARE\WOW6432Node\Classes\CLSID\{clsid}"),
+                ))
+                .is_ok()
+        })
+}
+
+/// COM components whose code lives in the app's folder, and the
+/// right-click menu and other Explorer handlers that load them.
+fn scan_com_and_shell(m: &AppMatcher, install_dir: Option<&Path>) -> Vec<Leftover> {
+    let mut out = Vec::new();
+    let mut clsids: HashSet<String> = HashSet::new();
+    if install_dir.is_some() {
+        for hive in [Hive::CurrentUser, Hive::LocalMachine] {
+            for base in [
+                format!(r"{CLASSES}\CLSID"),
+                r"SOFTWARE\WOW6432Node\Classes\CLSID".to_string(),
+            ] {
+                let parent = RegPath::new(hive, base);
+                let Ok(k) = open(&parent) else { continue };
+                for guid in k.enum_keys().flatten() {
+                    let ours = ["InprocServer32", "LocalServer32"].iter().any(|server| {
+                        sub_default(&k, &format!(r"{guid}\{server}"))
+                            .is_some_and(|v| points_into(&v, install_dir))
+                    });
+                    if ours {
+                        clsids.insert(guid.to_ascii_lowercase());
+                        out.push(key_leftover(
+                            parent.join(&guid),
+                            Confidence::High,
+                            "COM component whose code is in the app's folder",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for hive in [Hive::CurrentUser, Hive::LocalMachine] {
+        for parent in HANDLER_PARENTS {
+            for kind in HANDLER_KINDS {
+                let base = RegPath::new(hive, format!(r"{CLASSES}\{parent}\shellex\{kind}"));
+                let Ok(k) = open(&base) else { continue };
+                for name in k.enum_keys().flatten() {
+                    let clsid = if name.starts_with('{') {
+                        Some(name.clone())
+                    } else {
+                        sub_default(&k, &name)
+                    };
+                    let Some(clsid) = clsid.filter(|c| c.starts_with('{')) else {
+                        continue;
+                    };
+                    let (confidence, reason) = if clsids.contains(&clsid.to_ascii_lowercase()) {
+                        (Confidence::High, "adds the app to Explorer's menus")
+                    } else if m.is_app_name(&name) && !clsid_exists(&clsid) {
+                        (
+                            Confidence::Medium,
+                            "Explorer menu entry named after the app, whose component is gone",
+                        )
+                    } else {
+                        continue;
+                    };
+                    out.push(key_leftover(base.join(&name), confidence, reason));
+                }
+            }
+        }
+        let approved = RegPath::new(
+            hive,
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved",
+        );
+        if let Ok(k) = open(&approved) {
+            for (value, _) in k.enum_values().flatten() {
+                if clsids.contains(&value.to_ascii_lowercase()) {
+                    out.push(Leftover {
+                        target: Target::RegValue {
+                            key: approved.clone(),
+                            value,
+                        },
+                        confidence: Confidence::High,
+                        reason: "approves the app's Explorer extension".into(),
+                        size: None,
+                        owner: None,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------- services
+
+const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
+
+/// Windows services (and drivers) that run the app's code.
+fn scan_services(m: &AppMatcher, install_dir: Option<&Path>) -> Vec<Leftover> {
+    let mut out = Vec::new();
+    let base = RegPath::new(Hive::LocalMachine, SERVICES);
+    let Ok(k) = open(&base) else { return out };
+    let root = std::env::var("SystemRoot").ok();
+    for name in k.enum_keys().flatten() {
+        let Ok(sk) = k.open_subkey_with_flags(&name, KEY_READ | KEY_WOW64_64KEY) else {
+            continue;
+        };
+        let Some(image) = get_str(&sk, "ImagePath") else {
+            continue;
+        };
+        let dll = sk
+            .open_subkey_with_flags("Parameters", KEY_READ | KEY_WOW64_64KEY)
+            .ok()
+            .and_then(|p| get_str(&p, "ServiceDll"));
+        let in_dir = points_into(&image, install_dir)
+            || dll.as_deref().is_some_and(|d| points_into(d, install_dir));
+        let named =
+            m.is_app_name(&name) || get_str(&sk, "DisplayName").is_some_and(|d| m.is_app_name(&d));
+        let file_gone =
+            cmdline::target_file(&image, root.as_deref()).is_some_and(|f| !Path::new(&f).exists());
+        let (confidence, reason) = if in_dir {
+            (Confidence::High, "Windows service that runs the app's code")
+        } else if named && file_gone {
+            (
+                Confidence::Medium,
+                "Windows service named after the app, whose program file is gone",
+            )
+        } else {
+            continue;
+        };
+        out.push(Leftover {
+            target: Target::Service {
+                key: base.join(&name),
+                name,
+            },
+            confidence,
+            reason: reason.into(),
+            size: None,
+            owner: None,
+        });
+    }
+    out
+}
+
+fn sc(args: &[&str]) -> Result<std::process::Output> {
+    std::process::Command::new("sc.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("starting sc.exe")
+}
+
+/// Stop a service and remove it through the Service Control Manager. The
+/// caller has already backed up its registry key.
+pub fn delete_service(name: &str, key: &RegPath) -> Result<()> {
+    if sc(&["stop", name]).is_ok_and(|o| o.status.success()) {
+        // Give it up to 15 seconds to stop.
+        for _ in 0..30 {
+            let stopped = sc(&["query", name])
+                .map(|o| String::from_utf8_lossy(&o.stdout).contains("STOPPED"))
+                .unwrap_or(true);
+            if stopped {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    let out = sc(&["delete", name])?;
+    if out.status.success() {
+        return Ok(());
+    }
+    // Windows no longer knows the service, but its key is still there.
+    if open(key).is_ok() {
+        return delete_registry_key(key);
+    }
+    let msg = String::from_utf8_lossy(&out.stdout);
+    bail!(
+        "could not delete service {name}: {}",
+        msg.lines()
+            .map(str::trim)
+            .rfind(|l| !l.is_empty())
+            .unwrap_or("unknown error")
+    )
 }
 
 fn split_key(key: &RegPath) -> Result<(RegPath, &str)> {

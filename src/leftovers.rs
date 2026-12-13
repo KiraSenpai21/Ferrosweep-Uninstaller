@@ -77,6 +77,18 @@ pub fn path_within(path: &Path, base: &Path) -> bool {
     p == b || p.starts_with(&format!("{b}\\"))
 }
 
+/// True if a registry value (a command line, a path) refers to a file inside
+/// `dir`. Environment variables are expanded first.
+pub fn refers_to(data: &str, dir: &Path) -> bool {
+    let dir = dir.to_string_lossy().replace('/', "\\");
+    let dir = dir.trim_end_matches('\\').to_lowercase();
+    // Never treat a drive root ("c:") as an install folder.
+    dir.len() > 3
+        && cmdline::expand_env(data)
+            .to_lowercase()
+            .contains(&format!("{dir}\\"))
+}
+
 /// Refuse paths that must never be removed as a whole: drive roots, scan
 /// roots and anything that contains a scan root.
 pub fn is_protected(path: &Path, protected: &[PathBuf]) -> bool {
@@ -463,6 +475,16 @@ mod tests {
         // A shared folder is never guessed.
         app.uninstall_string = Some(r"C:\Windows\System32\msiexec.exe /X{x}".into());
         assert!(install_dir(&app, &m).is_none());
+    }
+
+    #[test]
+    fn refers_to_install_folder() {
+        let dir = Path::new(r"C:\Program Files\Widgetron");
+        assert!(refers_to(r#""C:\Program Files\Widgetron\w.exe" "%1""#, dir));
+        assert!(refers_to(r"c:\program files\widgetron\bin\x.dll", dir));
+        assert!(!refers_to(r"C:\Program Files\Widgetron2\w.exe", dir));
+        assert!(!refers_to(r"C:\Windows\notepad.exe", dir));
+        assert!(!refers_to(r"C:\anything", Path::new(r"C:\")));
     }
 
     #[test]

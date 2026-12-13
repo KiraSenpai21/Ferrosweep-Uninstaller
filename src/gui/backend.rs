@@ -464,6 +464,27 @@ fn demo_leftovers(app: &InstalledApp, level: ScanLevel) -> Vec<Leftover> {
             "key shares a word with the app name",
             Some(5_242_880),
         ),
+        leftover(
+            Target::RegKey(RegPath::new(
+                Hive::CurrentUser,
+                format!(r"SOFTWARE\Classes\{first}.Document"),
+            )),
+            Confidence::High,
+            "file type that opens with the app",
+            None,
+        ),
+        leftover(
+            Target::Service {
+                name: format!("{first}Update"),
+                key: RegPath::new(
+                    Hive::LocalMachine,
+                    format!(r"SYSTEM\CurrentControlSet\Services\{first}Update"),
+                ),
+            },
+            Confidence::High,
+            "Windows service that runs the app's code",
+            None,
+        ),
     ];
     let min = level.min_confidence();
     items.retain(|l| l.confidence >= min);

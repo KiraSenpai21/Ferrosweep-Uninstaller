@@ -56,6 +56,10 @@ pub fn delete_registry_value(_key: &RegPath, _value: &str) -> Result<()> {
     bail!(UNSUPPORTED)
 }
 
+pub fn delete_service(_name: &str, _key: &RegPath) -> Result<()> {
+    bail!(UNSUPPORTED)
+}
+
 pub fn import_registry(_file: &Path) -> Result<()> {
     bail!(UNSUPPORTED)
 }

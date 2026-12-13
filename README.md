@@ -28,8 +28,10 @@ command-line tool (`ferrosweep.exe`) for scripting.
   handy when you don't know a program's installed name.
 - **Finds leftovers** in Program Files, AppData (Roaming, Local, LocalLow),
   ProgramData, the Start menu, desktops and temp folders, and in the registry:
-  settings keys, the program's list entry, `App Paths` registrations and
-  start-up (`Run`/`RunOnce`) entries.
+  settings keys, the program's list entry, `App Paths` registrations,
+  start-up (`Run`/`RunOnce`) entries, **file associations** (file types,
+  "Open with" entries, extension links), **COM components and right-click
+  menu handlers**, and **Windows services**.
 - **Three scan levels**: `quick` (only certain matches), `standard` (default)
   and `deep` (also loose matches, unselected until you review them).
 - **Forced removal** (`force`) cleans up after programs that are already gone
@@ -146,12 +148,25 @@ An uninstall goes through these steps:
    things: Program Files, AppData (Roaming, Local, LocalLow), ProgramData, the
    Start menu, desktops, temp folders, and in the registry under `SOFTWARE`
    (both 64- and 32-bit views), start-up entries and executable registrations.
+   It also checks:
+   - **file associations** under `SOFTWARE\Classes` (the two halves of
+     `HKEY_CLASSES_ROOT`): file types whose open command or icon is in the
+     program's folder, the extensions that point to them (only the link is
+     removed, never the extension itself, so `.txt` and friends stay intact)
+     and "Open with" entries;
+   - **COM components** whose code is in the program's folder, and the
+     right-click menu, drag-and-drop and property-sheet handlers and
+     approved shell extensions that load them;
+   - **Windows services and drivers** that run a file from the program's
+     folder. These are stopped and removed through Windows' `sc.exe`.
+
    It compares what it finds against the program's name, its publisher and
    its install folder, and grades each match:
    - **high**: the install folder itself, or something named exactly after
      the program, or a start-up entry that runs a file from its folder;
    - **medium**: a publisher folder that holds nothing but this program, temp
-     folders, and close name matches;
+     folders, close name matches, and file types, menu handlers or services
+     named after the program whose program file is gone;
    - **low**: something that only shares one distinctive word with the
      program's name. These start unticked.
 5. **Review.** You see everything found and choose what goes.
@@ -159,7 +174,8 @@ An uninstall goes through these steps:
    removed: files and folders are moved into a backup folder, registry keys
    and values are exported to `.reg` files with Windows' `reg.exe`. The
    backup's `manifest.json` records where everything came from, so
-   **Restore** can put it back.
+   **Restore** can put it back. (A restored service is back in the registry
+   straight away; Windows starts using it again after a restart.)
 
 Safety rules apply throughout: drive roots, Windows and profile folders and
 the scanned folders themselves are never removed; shared keys such as

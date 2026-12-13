@@ -58,18 +58,24 @@ pub fn parse(command_line: &str) -> Option<Command> {
             args: rest[end + 1..].trim().to_string(),
         });
     }
+    // An unquoted path may contain spaces: it ends after the first
+    // executable file extension that is followed by a space or the end.
+    const EXTENSIONS: &[&str] = &[
+        ".exe", ".sys", ".dll", ".com", ".bat", ".cmd", ".scr", ".cpl", ".ocx", ".msc",
+    ];
     let lower = s.to_ascii_lowercase();
-    let mut search_from = 0;
-    while let Some(pos) = lower[search_from..].find(".exe") {
-        let end = search_from + pos + 4;
-        let at_boundary = lower[end..].chars().next().is_none_or(char::is_whitespace);
-        if at_boundary {
-            return Some(Command {
-                program: s[..end].to_string(),
-                args: s[end..].trim().to_string(),
-            });
+    for (i, _) in lower.match_indices('.') {
+        for ext in EXTENSIONS {
+            let end = i + ext.len();
+            if lower[i..].starts_with(ext)
+                && lower[end..].chars().next().is_none_or(char::is_whitespace)
+            {
+                return Some(Command {
+                    program: s[..end].to_string(),
+                    args: s[end..].trim().to_string(),
+                });
+            }
         }
-        search_from = end;
     }
     match s.split_once(char::is_whitespace) {
         Some((p, a)) => Some(Command {
@@ -81,6 +87,37 @@ pub fn parse(command_line: &str) -> Option<Command> {
             args: String::new(),
         }),
     }
+}
+
+/// The file a registered command runs: a shell `open` command, a COM server
+/// path or a service's `ImagePath`. Handles quotes, `%VARS%`, the `\\??\\`
+/// prefix of driver paths and paths relative to the Windows folder
+/// (`system32\\drivers\\x.sys`). `system_root` is the Windows folder.
+pub fn target_file(command: &str, system_root: Option<&str>) -> Option<String> {
+    let command = command.trim();
+    let command = command.strip_prefix(r"\??\").unwrap_or(command);
+    let program = expand_env(&parse(command)?.program);
+    let program = program
+        .strip_prefix(r"\??\")
+        .unwrap_or(&program)
+        .to_string();
+    let lower = program.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix(r"\systemroot\") {
+        let root = system_root?.trim_end_matches('\\');
+        return Some(format!(
+            r"{root}\{}",
+            &program[program.len() - rest.len()..]
+        ));
+    }
+    let absolute = program.starts_with('\\') || program.as_bytes().get(1) == Some(&b':');
+    if absolute {
+        return Some(program);
+    }
+    let root = system_root?.trim_end_matches('\\');
+    if lower.starts_with(r"system32\") || lower.starts_with(r"syswow64\") {
+        return Some(format!(r"{root}\{program}"));
+    }
+    None
 }
 
 fn is_msiexec(program: &str) -> bool {
@@ -196,6 +233,34 @@ mod tests {
             expand_env_with("100% sure %Nope%", lookup),
             "100% sure %Nope%"
         );
+    }
+
+    #[test]
+    fn finds_the_file_a_command_runs() {
+        let root = Some(r"C:\Windows");
+        let t = |c: &str| target_file(c, root);
+        assert_eq!(
+            t(r#""C:\Program Files\W\w.exe" "%1""#).as_deref(),
+            Some(r"C:\Program Files\W\w.exe")
+        );
+        assert_eq!(
+            t(r"C:\Program Files\W\svc.exe -k run").as_deref(),
+            Some(r"C:\Program Files\W\svc.exe")
+        );
+        assert_eq!(
+            t(r"\??\C:\Program Files\W\drv.sys").as_deref(),
+            Some(r"C:\Program Files\W\drv.sys")
+        );
+        assert_eq!(
+            t(r"system32\drivers\w.sys").as_deref(),
+            Some(r"C:\Windows\system32\drivers\w.sys")
+        );
+        assert_eq!(
+            t(r"\SystemRoot\System32\drivers\w.sys").as_deref(),
+            Some(r"C:\Windows\System32\drivers\w.sys")
+        );
+        assert_eq!(t("svchost.exe -k netsvcs"), None);
+        assert_eq!(t("  "), None);
     }
 
     #[test]

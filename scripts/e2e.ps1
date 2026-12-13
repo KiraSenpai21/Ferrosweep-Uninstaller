@@ -22,6 +22,20 @@ function Check($cond, $what) {
     Write-Host "ok: $what"
 }
 
+# reg.exe treats '*' literally (PowerShell's registry paths would not).
+function RegAdd([string]$key, [string]$value, [string]$data) {
+    if ($value) { reg.exe add $key /v $value /d $data /f | Out-Null }
+    else { reg.exe add $key /ve /d $data /f | Out-Null }
+    if ($LASTEXITCODE -ne 0) { throw "reg add $key failed" }
+}
+function RegExists([string]$key, [string]$value) {
+    if ($value) { reg.exe query $key /v $value 2>&1 | Out-Null } else { reg.exe query $key 2>&1 | Out-Null }
+    return $LASTEXITCODE -eq 0
+}
+$classes = 'HKCU\Software\Classes'
+$clsid   = '{6F0A1D2E-6C1B-4F7A-9D3E-0F5E2A7B8C91}'
+$service = 'FerrosweepTestWidgetron'
+
 # --- fake install
 New-Item -ItemType Directory -Force "$install\bin", "$appdata\Widgetron", $unrelated | Out-Null
 Set-Content "$install\bin\widgetron.exe" 'x'
@@ -39,6 +53,15 @@ Set-ItemProperty $uninstKey UninstallString "cmd.exe /c rmdir /s /q `"$install\b
 New-Item -Force $settings | Out-Null
 Set-ItemProperty $settings Theme 'dark'
 Set-ItemProperty $runKey WidgetronTray "`"$install\bin\widgetron.exe`" --tray"
+# File type, extension links, COM component, right-click handler, service.
+RegAdd "$classes\Widgetron.Document\shell\open\command" '' "`"$install\bin\widgetron.exe`" `"%1`""
+RegAdd "$classes\.wgt" '' 'Widgetron.Document'
+RegAdd "$classes\.txt\OpenWithProgids" 'Widgetron.Document' 'x'
+RegAdd "$classes\CLSID\$clsid\InprocServer32" '' "$install\bin\shellext.dll"
+RegAdd "$classes\*\shellex\ContextMenuHandlers\Widgetron" '' $clsid
+# The runner's install path has no spaces, so the path needs no inner quotes.
+sc.exe create $service binPath= "$install\bin\widgetron.exe --service" start= demand | Out-Null
+Check ($LASTEXITCODE -eq 0) 'test service created'
 
 # Second fake program, removed in the same batch.
 New-Item -ItemType Directory -Force "$gizmo\app", $gizmoData | Out-Null
@@ -69,6 +92,14 @@ Check ($null -eq (Get-ItemProperty $runKey -Name WidgetronTray -ErrorAction Sile
 Check (-not (Test-Path $gizmo)) 'second program folder removed'
 Check (-not (Test-Path $gizmoData)) 'second program data removed'
 Check (Test-Path "$unrelated\keep.txt") 'unrelated data untouched'
+Check (-not (RegExists "$classes\Widgetron.Document")) 'file type removed'
+Check (-not (RegExists "$classes\.wgt" '')) '.wgt link to the file type removed'
+Check (-not (RegExists "$classes\.txt\OpenWithProgids" 'Widgetron.Document')) '"Open with" entry for .txt removed'
+Check (RegExists "$classes\.txt") '.txt key itself kept'
+Check (-not (RegExists "$classes\CLSID\$clsid")) 'COM component removed'
+Check (-not (RegExists "$classes\*\shellex\ContextMenuHandlers\Widgetron")) 'right-click handler removed'
+sc.exe query $service | Out-Null
+Check ($LASTEXITCODE -ne 0) 'service removed'
 
 # --- restore
 $id = [regex]::Match($out, 'ferrosweep restore (\S+)').Groups[1].Value
@@ -79,4 +110,11 @@ Check (Test-Path "$appdata\Widgetron\settings.ini") 'AppData folder restored'
 Check ((Get-ItemProperty $settings).Theme -eq 'dark') 'settings key restored'
 Check ($null -ne (Get-ItemProperty $runKey -Name WidgetronTray -ErrorAction SilentlyContinue)) 'autostart entry restored'
 Check (Test-Path "$gizmoData\cache.bin") 'second program data restored'
+Check (RegExists "$classes\Widgetron.Document\shell\open\command") 'file type restored'
+Check (RegExists "$classes\.txt\OpenWithProgids" 'Widgetron.Document') '"Open with" entry restored'
+Check (RegExists "$classes\CLSID\$clsid\InprocServer32") 'COM component restored'
+Check (RegExists "$classes\*\shellex\ContextMenuHandlers\Widgetron") 'right-click handler restored'
+# A restored service is back in the registry; Windows loads it at the next restart.
+Check (RegExists "HKLM\SYSTEM\CurrentControlSet\Services\$service") 'service registration restored'
+reg.exe delete "HKLM\SYSTEM\CurrentControlSet\Services\$service" /f | Out-Null
 Write-Host 'All end-to-end checks passed.'

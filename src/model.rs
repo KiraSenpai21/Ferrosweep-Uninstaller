@@ -154,9 +154,20 @@ impl ScanLevel {
 /// What a leftover points at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Target {
-    Path { path: PathBuf, is_dir: bool },
+    Path {
+        path: PathBuf,
+        is_dir: bool,
+    },
     RegKey(RegPath),
-    RegValue { key: RegPath, value: String },
+    RegValue {
+        key: RegPath,
+        value: String,
+    },
+    /// A Windows service, removed through the Service Control Manager.
+    Service {
+        name: String,
+        key: RegPath,
+    },
 }
 
 impl fmt::Display for Target {
@@ -165,6 +176,7 @@ impl fmt::Display for Target {
             Target::Path { path, .. } => write!(f, "{}", path.display()),
             Target::RegKey(k) => write!(f, "{k}"),
             Target::RegValue { key, value } => write!(f, "{key}  [value: {value}]"),
+            Target::Service { name, key } => write!(f, "{name}  ({key})"),
         }
     }
 }
@@ -176,6 +188,7 @@ impl Target {
             Target::Path { is_dir: false, .. } => "file",
             Target::RegKey(_) => "reg key",
             Target::RegValue { .. } => "reg value",
+            Target::Service { .. } => "service",
         }
     }
 }
