@@ -1,6 +1,6 @@
 [package]
 name = "ferrosweep"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "A fast, thorough program uninstaller for Windows that also cleans up leftover files and registry entries"
