@@ -136,6 +136,51 @@ pub fn utf16_file(text: &str) -> Vec<u8> {
     out
 }
 
+/// Split an icon location (`"C:\\…\\app.exe",-101` or `C:\\…\\app.ico`) into
+/// the file and the icon's index (negative numbers are resource ids).
+/// Environment variables in the path are expanded.
+pub fn parse_icon_spec(spec: &str) -> Option<(String, i32)> {
+    let spec = spec.trim().trim_start_matches('@');
+    let (path, index) = match spec.rsplit_once(',') {
+        Some((p, i)) if i.trim().parse::<i32>().is_ok() => {
+            (p, i.trim().parse::<i32>().unwrap_or(0))
+        }
+        _ => (spec, 0),
+    };
+    let path = crate::cmdline::expand_env(path.trim().trim_matches('"').trim());
+    (!path.is_empty()).then_some((path, index))
+}
+
+/// Windows Installer keys programs by a "packed" form of their product
+/// code: `{12345678-9ABC-DEF0-1234-56789ABCDEF0}` becomes
+/// `87654321CBA90FED21436587A9CBED0F` (the first three parts reversed, the
+/// last two byte by byte).
+pub fn msi_packed_guid(guid: &str) -> Option<String> {
+    let g = guid.trim().trim_start_matches('{').trim_end_matches('}');
+    let parts: Vec<&str> = g.split('-').collect();
+    let lens = [8, 4, 4, 4, 12];
+    if parts.len() != 5
+        || parts
+            .iter()
+            .zip(lens)
+            .any(|(p, l)| p.len() != l || !p.chars().all(|c| c.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(32);
+    for p in &parts[..3] {
+        out.extend(p.chars().rev());
+    }
+    for p in &parts[3..] {
+        let b = p.as_bytes();
+        for pair in b.chunks(2) {
+            out.push(pair[1] as char);
+            out.push(pair[0] as char);
+        }
+    }
+    Some(out.to_ascii_uppercase())
+}
+
 /// Windows' Startup "approved" flag (the switch in Task Manager's Startup
 /// tab): the first byte is even when the entry is on, odd when it is off.
 pub fn approved_is_enabled(data: &[u8]) -> bool {
@@ -246,6 +291,45 @@ mod tests {
         let long = reg_value_file("HKEY_CURRENT_USER\\X", "v", 3, &[0xAB; 60]);
         assert_eq!(long.matches(",\\\r\n  ").count(), 2);
         assert_eq!(utf16_file("A")[..4], [0xFF, 0xFE, 0x41, 0x00]);
+    }
+
+    #[test]
+    fn icon_specs() {
+        assert_eq!(
+            parse_icon_spec(r#""C:\Program Files\W\w.exe",0"#),
+            Some((r"C:\Program Files\W\w.exe".into(), 0))
+        );
+        assert_eq!(
+            parse_icon_spec(r"C:\W\w.dll,-101"),
+            Some((r"C:\W\w.dll".into(), -101))
+        );
+        assert_eq!(
+            parse_icon_spec(r"C:\W\app.ico"),
+            Some((r"C:\W\app.ico".into(), 0))
+        );
+        assert_eq!(
+            parse_icon_spec(r"C:\Odd,Name\app.exe"),
+            Some((r"C:\Odd,Name\app.exe".into(), 0))
+        );
+        assert_eq!(parse_icon_spec("  "), None);
+    }
+
+    #[test]
+    fn packs_msi_product_codes() {
+        // Each of the first three parts reversed; the last two byte by byte.
+        assert_eq!(
+            msi_packed_guid("{12345678-9ABC-DEF0-1234-56789ABCDEF0}").as_deref(),
+            Some("87654321CBA90FED21436587A9CBED0F")
+        );
+        assert_eq!(
+            msi_packed_guid("{12345678-9abc-def0-1234-56789abcdef0}").as_deref(),
+            Some("87654321CBA90FED21436587A9CBED0F")
+        );
+        assert_eq!(msi_packed_guid("not-a-guid"), None);
+        assert_eq!(
+            msi_packed_guid("{1234567-9ABC-DEF0-1234-56789ABCDEF0}"),
+            None
+        );
     }
 
     #[test]
