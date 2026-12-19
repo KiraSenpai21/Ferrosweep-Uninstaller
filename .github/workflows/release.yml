@@ -1,8 +1,9 @@
 name: Release
 
 # When a release is published on GitHub, build Ferrosweep on Windows, test
-# it, and attach ferrosweep.exe, a zip of it with the README and licence,
-# and SHA-256 checksums to that release.
+# it, and attach the installer (Ferrosweep-Setup-<tag>.exe), the portable
+# ferrosweep.exe, a zip of it with the README and licence, and SHA-256
+# checksums to that release.
 on:
   release:
     types: [published]
@@ -32,6 +33,12 @@ jobs:
       - name: End-to-end test of the release build
         shell: pwsh
         run: ./scripts/e2e.ps1 -Exe target/release/ferrosweep.exe
+      - name: Build the installer
+        shell: pwsh
+        run: ./scripts/build-installer.ps1 -Exe target/release/ferrosweep.exe -Out "Ferrosweep-Setup-$env:TAG.exe"
+      - name: Install and uninstall with the installer
+        shell: pwsh
+        run: ./scripts/e2e-installer.ps1 -Setup "Ferrosweep-Setup-$env:TAG.exe"
       - name: Package
         shell: pwsh
         run: |
@@ -40,7 +47,7 @@ jobs:
           Copy-Item target/release/ferrosweep.exe, README.md, LICENSE $dir
           Compress-Archive -Path $dir -DestinationPath "$dir.zip"
           Copy-Item target/release/ferrosweep.exe .
-          $sums = foreach ($f in @("$dir.zip", 'ferrosweep.exe')) {
+          $sums = foreach ($f in @("Ferrosweep-Setup-$env:TAG.exe", "$dir.zip", 'ferrosweep.exe')) {
             "$((Get-FileHash $f -Algorithm SHA256).Hash.ToLower())  $f"
           }
           Set-Content SHA256SUMS.txt $sums
@@ -50,4 +57,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $dir = "Ferrosweep-$env:TAG-windows-x64"
-          gh release upload $env:TAG ferrosweep.exe "$dir.zip" SHA256SUMS.txt --clobber --repo $env:GITHUB_REPOSITORY
+          gh release upload $env:TAG "Ferrosweep-Setup-$env:TAG.exe" ferrosweep.exe "$dir.zip" SHA256SUMS.txt --clobber --repo $env:GITHUB_REPOSITORY

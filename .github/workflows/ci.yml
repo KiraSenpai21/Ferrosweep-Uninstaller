@@ -27,7 +27,15 @@ jobs:
       - name: Uninstall a fake app, then restore it
         shell: pwsh
         run: ./scripts/e2e.ps1 -Exe target/release/ferrosweep.exe
+      - name: Build the installer
+        shell: pwsh
+        run: ./scripts/build-installer.ps1 -Exe target/release/ferrosweep.exe -Out Ferrosweep-Setup.exe
+      - name: Install and uninstall with the installer
+        shell: pwsh
+        run: ./scripts/e2e-installer.ps1 -Setup Ferrosweep-Setup.exe
       - uses: actions/upload-artifact@v4
         with:
           name: ferrosweep-windows-x64
-          path: target/release/ferrosweep.exe
+          path: |
+            target/release/ferrosweep.exe
+            Ferrosweep-Setup.exe
