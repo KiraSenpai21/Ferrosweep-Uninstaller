@@ -12,4 +12,5 @@ pub mod model;
 pub mod ops;
 pub mod platform;
 pub mod startup;
+pub mod store;
 pub mod winfmt;

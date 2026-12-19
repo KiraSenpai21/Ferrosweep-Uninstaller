@@ -466,13 +466,19 @@ fn cmd_info(query: &str) -> Result<()> {
         "Windows Installer: {}",
         if app.is_msi { "yes" } else { "no" }
     );
+    if let Some(pkg) = &app.store {
+        println!("Store app:        yes (package {})", pkg.family_name);
+    }
     if let Some(k) = &app.registry_key {
         println!("Registry entry:   {k}");
     }
     match platform::app_icon(&app, 32) {
         Some(icon) => {
             let visible = icon.rgba.chunks(4).filter(|p| p[3] > 0).count();
-            println!("Icon:             {} x {} pixels, {visible} visible", icon.width, icon.height);
+            println!(
+                "Icon:             {} x {} pixels, {visible} visible",
+                icon.width, icon.height
+            );
         }
         None => println!("Icon:             -"),
     }

@@ -4,7 +4,8 @@
 use anyhow::{bail, Context, Result};
 use ferrosweep::backup::{self, Entry, Manifest, Report};
 use ferrosweep::model::{
-    Confidence, Hive, Icon, InstalledApp, Leftover, RegPath, RestorePoint, ScanLevel, Target,
+    Confidence, Hive, Icon, InstalledApp, Leftover, RegPath, RestorePoint, ScanLevel, StorePackage,
+    Target,
 };
 use ferrosweep::{cleaner, cmdline, disk, ops, platform, startup};
 use std::path::{Path, PathBuf};
@@ -479,6 +480,7 @@ fn sample(
         display_icon: None,
         is_msi: false,
         is_system: false,
+        store: None,
     }
 }
 
@@ -592,6 +594,40 @@ impl Demo {
         );
         rt.is_system = true;
         apps.push(rt);
+        apps.extend(
+            [
+                (
+                    "Lumen Photos",
+                    "Lumen Labs",
+                    "2026.11.0.0",
+                    "LumenLabs.Photos",
+                    "20261120",
+                ),
+                (
+                    "Skyline Weather",
+                    "Skyline Apps",
+                    "4.12.3.0",
+                    "SkylineApps.Weather",
+                    "20250402",
+                ),
+            ]
+            .map(|(name, publisher, version, pkg, date)| {
+                let full = format!("{pkg}_{version}_x64__demo8wekyb3d");
+                let mut a = InstalledApp::manual(name, Some(publisher), None);
+                a.id = full.clone();
+                a.version = Some(version.into());
+                a.install_date = Some(date.into());
+                a.store = Some(StorePackage {
+                    install_dir: Some(PathBuf::from(format!(
+                        r"C:\Program Files\WindowsApps\{full}"
+                    ))),
+                    full_name: full,
+                    family_name: format!("{pkg}_demo8wekyb3d"),
+                    logo: None,
+                });
+                a
+            }),
+        );
         Self {
             apps: Mutex::new(apps),
             backups: Mutex::new(Vec::new()),
@@ -833,15 +869,29 @@ fn demo_leftovers(app: &InstalledApp, level: ScanLevel) -> Vec<Leftover> {
     let publisher = app.publisher.clone().unwrap_or_default();
     let first = folder.split(' ').next().unwrap_or(&folder).to_string();
     let mut items = vec![
-        leftover(
-            Target::Path {
-                path: app.install_location.clone().unwrap_or_default(),
-                is_dir: true,
-            },
-            Confidence::High,
-            "install location",
-            Some(3_481_600),
-        ),
+        match &app.store {
+            Some(pkg) => leftover(
+                Target::Path {
+                    path: PathBuf::from(format!(
+                        r"C:\Users\you\AppData\Local\Packages\{}",
+                        pkg.family_name
+                    )),
+                    is_dir: true,
+                },
+                Confidence::High,
+                "the Store app's data folder",
+                Some(41_943_040),
+            ),
+            None => leftover(
+                Target::Path {
+                    path: app.install_location.clone().unwrap_or_default(),
+                    is_dir: true,
+                },
+                Confidence::High,
+                "install location",
+                Some(3_481_600),
+            ),
+        },
         leftover(
             Target::Path {
                 path: PathBuf::from(format!(r"C:\Users\you\AppData\Roaming\{folder}")),

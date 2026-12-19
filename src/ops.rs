@@ -1,8 +1,9 @@
 //! High-level operations used by both front ends.
 
 use crate::matcher::AppMatcher;
+use crate::model::{Confidence, Target};
 use crate::model::{InstalledApp, Leftover, ScanLevel};
-use crate::{leftovers, platform};
+use crate::{leftovers, platform, store};
 use anyhow::Result;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -27,6 +28,29 @@ fn raw_leftovers(app: &InstalledApp) -> Vec<Leftover> {
     let roots = platform::file_scan_roots();
     let mut found = leftovers::scan_files(&m, dir.as_deref(), &roots, &platform::protected_paths());
     found.extend(platform::scan_registry(app, &m, dir.as_deref()));
+    // A Store app's data folder, which Windows can leave behind.
+    if let (Some(pkg), Some(local)) = (&app.store, std::env::var_os("LOCALAPPDATA")) {
+        let data = store::data_dir(pkg, std::path::Path::new(&local));
+        if data.is_dir() {
+            found.push(Leftover {
+                target: Target::Path {
+                    path: data,
+                    is_dir: true,
+                },
+                confidence: Confidence::High,
+                reason: "the Store app's data folder".into(),
+                size: None,
+                owner: None,
+            });
+        }
+    }
+    // Folders Windows manages itself (such as WindowsApps) are off limits,
+    // including everything inside them.
+    let untouchable = platform::untouchable_dirs();
+    found.retain(|l| match &l.target {
+        Target::Path { path, .. } => !untouchable.iter().any(|u| leftovers::path_within(path, u)),
+        _ => true,
+    });
     found
 }
 

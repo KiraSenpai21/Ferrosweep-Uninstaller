@@ -138,6 +138,10 @@ fn looks_like_guid(s: &str) -> bool {
 /// MSI entries often register `MsiExec.exe /I{GUID}` (which opens the
 /// "modify" dialog), so that is rewritten to `/X{GUID}`.
 pub fn uninstall_command(app: &InstalledApp, quiet: bool) -> Option<Command> {
+    // Store apps are removed by Windows itself (silently, always).
+    if let Some(pkg) = &app.store {
+        return crate::store::remove_command(pkg);
+    }
     if quiet {
         if let Some(q) = app.quiet_uninstall_string.as_deref().and_then(parse) {
             return Some(expand(q));

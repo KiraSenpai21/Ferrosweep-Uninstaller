@@ -1180,6 +1180,7 @@ impl FerroApp {
                     match app.registry_key.as_ref().map(|k| k.hive) {
                         Some(Hive::LocalMachine) => "All users".into(),
                         Some(Hive::CurrentUser) => "This user".into(),
+                        None if app.store.is_some() => "This user".into(),
                         None => dash(),
                     },
                 );
@@ -1192,12 +1193,17 @@ impl FerroApp {
                 );
                 row(
                     "Installer",
-                    if app.is_msi {
+                    if app.store.is_some() {
+                        "Microsoft Store app".into()
+                    } else if app.is_msi {
                         "Windows Installer (MSI)".into()
                     } else {
                         "Own uninstaller".into()
                     },
                 );
+                if let Some(pkg) = &app.store {
+                    row("Package", pkg.family_name.clone());
+                }
                 row(
                     "Registry",
                     app.registry_key
@@ -1404,6 +1410,17 @@ impl FerroApp {
                     });
                     row.col(|ui| {
                         app_badge(ui, self.icons.get(&key), &a.name, 18.0);
+                        if a.store.is_some() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("Store")
+                                        .small()
+                                        .color(Color32::from_rgb(0x4C, 0x8B, 0xF5)),
+                                )
+                                .selectable(false),
+                            )
+                            .on_hover_text("Microsoft Store app: removed by Windows itself");
+                        }
                         ui.add(egui::Label::new(&a.name).truncate().selectable(false));
                     });
                     row.col(|ui| {

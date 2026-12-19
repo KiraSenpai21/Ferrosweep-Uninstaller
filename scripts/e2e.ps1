@@ -89,6 +89,12 @@ $info = & $Exe info widgetron | Out-String
 $m = [regex]::Match($info, 'Icon:\s+32 x 32 pixels, (\d+) visible')
 Check ($m.Success -and [int]$m.Groups[1].Value -gt 100) "program icon extracted ($($m.Value))"
 
+# --- the full list, including Microsoft Store apps, is valid JSON
+$all = & $Exe list --all --json | Out-String
+$parsed = $all | ConvertFrom-Json
+$storeApps = @($parsed | Where-Object { $_.store })
+Check ($LASTEXITCODE -eq 0 -and $parsed.Count -gt 0) "full program list readable ($($parsed.Count) programs, $($storeApps.Count) Store apps)"
+
 # --- listing and scanning
 $list = & $Exe list widgetron | Out-String
 Write-Host $list
