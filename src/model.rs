@@ -162,7 +162,7 @@ pub enum RestorePoint {
 }
 
 /// How aggressive the leftover scan is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
 pub enum ScanLevel {
     /// Only items that certainly belong to the app.
     Quick,

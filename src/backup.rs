@@ -37,6 +37,10 @@ pub fn backup_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("FERROSWEEP_BACKUP_DIR") {
         return PathBuf::from(dir);
     }
+    // A folder chosen in Settings.
+    if let Some(dir) = crate::settings::Settings::load().backup_dir {
+        return dir;
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         return PathBuf::from(local).join("Ferrosweep").join("backups");
     }

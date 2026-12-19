@@ -26,7 +26,9 @@
 !define PUBLISHER "Ferrosweep project"
 !define URL "https://github.com/KiraSenpai21/Ferrosweep-Uninstaller"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Ferrosweep"
-!define ROOT ".." ; makensis works from this script's folder
+; The repository folder, as a full path: relative paths in File commands
+; are not reliable on Windows.
+!define ROOT "${__FILEDIR__}\.."
 
 Unicode true
 SetCompressor /SOLID lzma
@@ -52,15 +54,15 @@ VIAddVersionKey "LegalCopyright" "GPL-3.0-or-later"
 !include "x64.nsh"
 !include "nsDialogs.nsh"
 
-!define MUI_ICON "${ROOT}/assets/ferrosweep.ico"
-!define MUI_UNICON "${ROOT}/assets/ferrosweep.ico"
+!define MUI_ICON "${ROOT}\assets\ferrosweep.ico"
+!define MUI_UNICON "${ROOT}\assets\ferrosweep.ico"
 !define MUI_ABORTWARNING
 !define MUI_COMPONENTSPAGE_NODESC
 
 ; ---------------------------------------------------------------- pages
 
 !insertmacro MUI_PAGE_WELCOME
-!insertmacro MUI_PAGE_LICENSE "${ROOT}/LICENSE"
+!insertmacro MUI_PAGE_LICENSE "${ROOT}\LICENSE"
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -104,8 +106,8 @@ Section "${APP} (required)" SecCore
     Abort "${APP} was running, so it could not be updated."
   ${EndIf}
 
-  File "/oname=LICENSE.txt" "${ROOT}/LICENSE"
-  File "${ROOT}/README.md"
+  File "/oname=LICENSE.txt" "${ROOT}\LICENSE"
+  File "${ROOT}\README.md"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   CreateShortCut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\ferrosweep.exe" "" "$INSTDIR\ferrosweep.exe" 0

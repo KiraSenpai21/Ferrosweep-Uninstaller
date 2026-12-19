@@ -11,6 +11,8 @@ pub mod matcher;
 pub mod model;
 pub mod ops;
 pub mod platform;
+pub mod settings;
 pub mod startup;
 pub mod store;
+pub mod tweaks;
 pub mod winfmt;

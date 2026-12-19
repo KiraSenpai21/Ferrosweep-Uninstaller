@@ -133,6 +133,143 @@ impl Entry {
     }
 }
 
+/// Never recommended: security software, drivers and hardware tools, cloud
+/// sync, VPNs, input and accessibility tools, password managers. Turning
+/// these off can leave a PC unprotected or a device not working as expected.
+const KEEP: &[&str] = &[
+    "securityhealth",
+    "windowsdefender",
+    "defender",
+    "avast",
+    "avg",
+    "norton",
+    "mcafee",
+    "bitdefender",
+    "kaspersky",
+    "eset",
+    "malwarebytes",
+    "sophos",
+    "trend micro",
+    "webroot",
+    "avira",
+    "panda",
+    "f-secure",
+    "realtek",
+    "nvidia",
+    "amd",
+    "radeon",
+    "intel",
+    "synaptics",
+    "elan",
+    "alps",
+    "logitech",
+    "razer",
+    "corsair",
+    "steelseries",
+    "wacom",
+    "dolby",
+    "waves",
+    "nahimic",
+    "conexant",
+    "idt",
+    "thunderbolt",
+    "onedrive",
+    "dropbox",
+    "google drive",
+    "googledrivesync",
+    "icloud",
+    "box sync",
+    "nextcloud",
+    "backup",
+    "vpn",
+    "wireguard",
+    "openvpn",
+    "ctfmon",
+    "keyboard",
+    "touchpad",
+    "accessibility",
+    "narrator",
+    "password",
+    "bitwarden",
+    "1password",
+    "keepass",
+    "lastpass",
+];
+
+/// What usually doesn't need to start with Windows, and why.
+const SUGGEST: &[(&[&str], &str)] = &[
+    (
+        &["update", "updater", "adobearm", "jusched", "edgeupdate", "softwareupdate", "autoupdate"],
+        "Checks for updates. The program does this itself when you open it.",
+    ),
+    (
+        &[
+            "steam", "epicgameslauncher", "epic games", "eadesktop", "ea app", "origin", "battle.net", "ubisoft",
+            "upc.exe", "gog galaxy", "galaxyclient", "riotclient", "riot client", "rockstar", "launcher",
+        ],
+        "A game launcher. It starts when you open it, or when you start a game.",
+    ),
+    (
+        &["discord", "spotify", "teams", "skype", "zoom", "slack", "whatsapp", "telegram", "messenger"],
+        "A chat or media app. Starting it with Windows only makes start-up slower; open it when you need it.",
+    ),
+    (
+        &[
+            "ccxprocess", "creative cloud", "acrotray", "itunes", "ituneshelper", "quicktime", "cortana",
+            "--no-startup-window", "helper", "tray",
+        ],
+        "A helper that keeps part of an app ready in the background. The app works without it.",
+    ),
+];
+
+/// Why `e` could be switched off, if it is a good candidate. Only entries
+/// that are on and can be switched off (not services, not RunOnce) are
+/// considered; programs Ferrosweep doesn't recognise are left alone.
+pub fn recommendation(e: &Entry) -> Option<&'static str> {
+    if !e.enabled || !e.can_toggle() || matches!(e.source, Source::Service { .. }) {
+        return None;
+    }
+    if e.missing {
+        return Some("Its program no longer exists, so it does nothing but slow start-up down.");
+    }
+    let text = format!("{} {}", e.name, e.command).to_lowercase();
+    if KEEP.iter().any(|k| text.contains(k)) {
+        return None;
+    }
+    SUGGEST
+        .iter()
+        .find(|(words, _)| words.iter().any(|w| text.contains(w)))
+        .map(|(_, why)| *why)
+}
+
+fn applied_file() -> PathBuf {
+    crate::settings::config_dir().join("startup-recommendations.json")
+}
+
+/// The entries switched off by applying recommendations, so they can be
+/// turned back on.
+pub fn load_applied() -> Vec<Entry> {
+    std::fs::read(applied_file())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Remember what applying recommendations switched off (an empty list
+/// forgets it).
+pub fn save_applied(entries: &[Entry]) -> anyhow::Result<()> {
+    let path = applied_file();
+    if entries.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return Ok(());
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(entries)?)?;
+    Ok(())
+}
+
 /// Find entries by name: an exact (case-insensitive) match wins, otherwise
 /// every entry whose name contains `query`.
 pub fn find<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
@@ -226,6 +363,63 @@ mod tests {
             ..e
         };
         assert!(svc.as_leftover().is_none() && !svc.can_remove());
+    }
+
+    fn named(name: &str, command: &str) -> Entry {
+        Entry {
+            name: name.into(),
+            command: command.into(),
+            ..reg(Hive::CurrentUser, "x", false)
+        }
+    }
+
+    #[test]
+    fn recommends_what_need_not_start() {
+        assert!(
+            recommendation(&named("Steam", r#""C:\Steam\steam.exe" -silent"#))
+                .unwrap()
+                .contains("game launcher")
+        );
+        assert!(
+            recommendation(&named("GoogleUpdate", "GoogleUpdate.exe /c"))
+                .unwrap()
+                .contains("updates")
+        );
+        assert!(recommendation(&named("Spotify", "Spotify.exe --autostart")).is_some());
+        // Kept: security, drivers, sync.
+        assert!(recommendation(&named("SecurityHealth", "SecurityHealthSystray.exe")).is_none());
+        assert!(recommendation(&named(
+            "RtkAudUService",
+            r"C:\Windows\realtek\RtkAudUService64.exe"
+        ))
+        .is_none());
+        assert!(recommendation(&named("OneDrive", "OneDrive.exe /background")).is_none());
+        assert!(
+            recommendation(&named("NVIDIA Update Helper", "nvupdate.exe")).is_none(),
+            "keep wins over suggest"
+        );
+        // Programs it doesn't recognise aren't guessed at.
+        assert!(recommendation(&named("Widgetron", "w.exe")).is_none());
+        // Missing programs are always worth switching off.
+        let mut gone = named("Widgetron", "w.exe");
+        gone.missing = true;
+        assert!(recommendation(&gone).unwrap().contains("no longer exists"));
+        // Already off, RunOnce and services are left out.
+        let mut off = named("Steam", "steam.exe");
+        off.enabled = false;
+        assert!(recommendation(&off).is_none());
+        let once = Entry {
+            name: "Steam".into(),
+            ..reg(Hive::CurrentUser, "RunOnce", true)
+        };
+        assert!(recommendation(&once).is_none());
+        let svc = Entry {
+            source: Source::Service {
+                name: "Steam Client Service".into(),
+            },
+            ..named("Steam Client Service", "steamservice.exe")
+        };
+        assert!(recommendation(&svc).is_none());
     }
 
     #[test]
