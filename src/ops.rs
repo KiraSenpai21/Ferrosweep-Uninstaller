@@ -1,8 +1,9 @@
 //! High-level operations used by both front ends.
 
 use crate::matcher::AppMatcher;
+use crate::model::{Confidence, Target};
 use crate::model::{InstalledApp, Leftover, ScanLevel};
-use crate::{leftovers, platform};
+use crate::{leftovers, platform, store};
 use anyhow::Result;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -27,6 +28,29 @@ fn raw_leftovers(app: &InstalledApp) -> Vec<Leftover> {
     let roots = platform::file_scan_roots();
     let mut found = leftovers::scan_files(&m, dir.as_deref(), &roots, &platform::protected_paths());
     found.extend(platform::scan_registry(app, &m, dir.as_deref()));
+    // A Store app's data folder, which Windows can leave behind.
+    if let (Some(pkg), Some(local)) = (&app.store, std::env::var_os("LOCALAPPDATA")) {
+        let data = store::data_dir(pkg, std::path::Path::new(&local));
+        if data.is_dir() {
+            found.push(Leftover {
+                target: Target::Path {
+                    path: data,
+                    is_dir: true,
+                },
+                confidence: Confidence::High,
+                reason: "the Store app's data folder".into(),
+                size: None,
+                owner: None,
+            });
+        }
+    }
+    // Folders Windows manages itself (such as WindowsApps) are off limits,
+    // including everything inside them.
+    let untouchable = platform::untouchable_dirs();
+    found.retain(|l| match &l.target {
+        Target::Path { path, .. } => !untouchable.iter().any(|u| leftovers::path_within(path, u)),
+        _ => true,
+    });
     found
 }
 
@@ -144,6 +168,49 @@ pub fn wait_until_gone(app: &InstalledApp, timeout: Duration) -> bool {
     !platform::is_still_installed(app)
 }
 
+/// The program list as CSV (for a spreadsheet): name, version, publisher,
+/// size in MB, install date, type and install folder.
+pub fn programs_csv(apps: &[InstalledApp]) -> String {
+    fn field(s: &str) -> String {
+        if s.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", s.replace('"', "\"\""))
+        } else {
+            s.to_string()
+        }
+    }
+    let mut out = String::from("Name,Version,Publisher,Size (MB),Installed,Type,Folder\r\n");
+    for a in apps {
+        let kind = if a.store.is_some() {
+            "Store app"
+        } else if a.is_system {
+            "System component"
+        } else {
+            "Program"
+        };
+        let size = a
+            .estimated_size_kb
+            .map(|k| format!("{:.1}", k as f64 / 1024.0))
+            .unwrap_or_default();
+        let folder = a
+            .install_location
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let row = [
+            a.name.as_str(),
+            a.version.as_deref().unwrap_or(""),
+            a.publisher.as_deref().unwrap_or(""),
+            &size,
+            a.install_date.as_deref().unwrap_or(""),
+            kind,
+            &folder,
+        ];
+        out.push_str(&row.iter().map(|f| field(f)).collect::<Vec<_>>().join(","));
+        out.push_str("\r\n");
+    }
+    out
+}
+
 /// "1.5 MB" style sizes.
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -197,6 +264,26 @@ mod tests {
         // A too-general install folder ("C:\Program Files") never claims files.
         assert_eq!(find(r"C:\Program Files\Other\o.exe"), None);
         assert_eq!(find(r"C:\Windows\explorer.exe"), None);
+    }
+
+    #[test]
+    fn csv_export_quotes_awkward_fields() {
+        let mut a = app(
+            "Widgetron, Deluxe",
+            "Acme \"Inc\"",
+            Some(r"C:\Program Files\W"),
+        );
+        a.estimated_size_kb = Some(2048);
+        let csv = programs_csv(&[a]);
+        let mut lines = csv.lines();
+        assert_eq!(
+            lines.next(),
+            Some("Name,Version,Publisher,Size (MB),Installed,Type,Folder")
+        );
+        assert_eq!(
+            lines.next(),
+            Some(r#""Widgetron, Deluxe",,"Acme ""Inc""",2.0,,Program,C:\Program Files\W"#)
+        );
     }
 
     #[test]

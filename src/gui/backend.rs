@@ -4,9 +4,10 @@
 use anyhow::{bail, Context, Result};
 use ferrosweep::backup::{self, Entry, Manifest, Report};
 use ferrosweep::model::{
-    Confidence, Hive, Icon, InstalledApp, Leftover, RegPath, RestorePoint, ScanLevel, Target,
+    Confidence, Hive, Icon, InstalledApp, Leftover, RegPath, RestorePoint, ScanLevel, StorePackage,
+    Target,
 };
-use ferrosweep::{cleaner, cmdline, disk, ops, platform, startup};
+use ferrosweep::{cleaner, cmdline, disk, ops, platform, startup, tweaks};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -38,6 +39,17 @@ pub trait Backend: Send + Sync + 'static {
     fn remove_startup(&self, entry: &startup::Entry) -> Result<Report>;
     /// The program's icon, 32 × 32, if it has one.
     fn app_icon(&self, app: &InstalledApp) -> Option<Icon>;
+    /// Every tweak with its current state.
+    fn tweaks(&self) -> Result<Vec<tweaks::Status>>;
+    fn apply_tweak(&self, id: &str) -> Result<()>;
+    fn undo_tweak(&self, id: &str) -> Result<()>;
+    /// Switch off the recommended start-up entries, remembering them so
+    /// they can be turned back on. Returns how many were switched off.
+    fn apply_startup_recommendations(&self, entries: &[startup::Entry]) -> Result<usize>;
+    /// Turn back on what applying recommendations switched off.
+    fn revert_startup_recommendations(&self) -> Result<usize>;
+    /// How many entries applying recommendations switched off (and can be reverted).
+    fn startup_revertable(&self) -> usize;
     /// Drives (or top folders) that can be scanned.
     fn disk_roots(&self) -> Vec<PathBuf>;
     fn scan_disk(&self, root: &Path, progress: &disk::Progress) -> disk::Node;
@@ -123,6 +135,66 @@ impl Backend for Real {
         platform::app_icon(app, 32)
     }
 
+    fn tweaks(&self) -> Result<Vec<tweaks::Status>> {
+        let sys =
+            tweaks::system().context("tweaks change Windows settings, so they need Windows")?;
+        Ok(tweaks::status(&*sys, &tweaks::default_store()))
+    }
+
+    fn apply_tweak(&self, id: &str) -> Result<()> {
+        let sys = tweaks::system().context("tweaks need Windows")?;
+        tweaks::apply(&*sys, &tweaks::default_store(), id)
+    }
+
+    fn undo_tweak(&self, id: &str) -> Result<()> {
+        let sys = tweaks::system().context("tweaks need Windows")?;
+        tweaks::undo(&*sys, &tweaks::default_store(), id)
+    }
+
+    fn apply_startup_recommendations(&self, entries: &[startup::Entry]) -> Result<usize> {
+        let mut done = startup::load_applied();
+        let mut count = 0;
+        let mut first_error = None;
+        for e in entries {
+            match platform::set_startup_enabled(e, false) {
+                Ok(()) => {
+                    let mut off = e.clone();
+                    off.enabled = false;
+                    done.push(off);
+                    count += 1;
+                }
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+        startup::save_applied(&done)?;
+        match first_error {
+            Some(e) if count == 0 => Err(e),
+            _ => Ok(count),
+        }
+    }
+
+    fn revert_startup_recommendations(&self) -> Result<usize> {
+        let mut left = Vec::new();
+        let mut count = 0;
+        for e in startup::load_applied() {
+            match platform::set_startup_enabled(&e, true) {
+                Ok(()) => count += 1,
+                Err(_) => left.push(e),
+            }
+        }
+        startup::save_applied(&left)?;
+        if !left.is_empty() && count == 0 {
+            anyhow::bail!("could not turn the entries back on (entries for all users need administrator rights)");
+        }
+        Ok(count)
+    }
+
+    fn startup_revertable(&self) -> usize {
+        startup::load_applied().len()
+    }
+
     fn disk_roots(&self) -> Vec<PathBuf> {
         if cfg!(windows) {
             // Skip A: and B:, which can be slow to probe.
@@ -179,6 +251,54 @@ pub struct Demo {
     startup: Mutex<Vec<startup::Entry>>,
     /// Cleaner categories already cleaned in this demo session.
     cleaned: Mutex<Vec<String>>,
+    /// Start-up entries switched off by "Apply recommendations".
+    startup_applied: Mutex<Vec<startup::Entry>>,
+    /// A pretend registry and power plan, so tweaks work (and undo) for real
+    /// without touching this PC.
+    registry: DemoRegistry,
+    tweak_store: PathBuf,
+}
+
+/// In-memory stand-in for the registry and power plans, for demo mode.
+#[derive(Default)]
+pub struct DemoRegistry {
+    values: Mutex<std::collections::HashMap<(Hive, String, String), tweaks::RegData>>,
+    power: Mutex<String>,
+}
+
+impl tweaks::System for DemoRegistry {
+    fn read(&self, hive: Hive, key: &str, value: &str) -> Option<tweaks::RegData> {
+        self.values
+            .lock()
+            .unwrap()
+            .get(&(hive, key.to_lowercase(), value.to_lowercase()))
+            .cloned()
+    }
+
+    fn write(&self, hive: Hive, key: &str, value: &str, data: &tweaks::RegData) -> Result<()> {
+        self.values.lock().unwrap().insert(
+            (hive, key.to_lowercase(), value.to_lowercase()),
+            data.clone(),
+        );
+        Ok(())
+    }
+
+    fn delete(&self, hive: Hive, key: &str, value: &str) -> Result<()> {
+        self.values
+            .lock()
+            .unwrap()
+            .remove(&(hive, key.to_lowercase(), value.to_lowercase()));
+        Ok(())
+    }
+
+    fn active_power_scheme(&self) -> Option<String> {
+        Some(self.power.lock().unwrap().clone())
+    }
+
+    fn set_power_scheme(&self, guid: &str) -> Result<()> {
+        *self.power.lock().unwrap() = guid.to_string();
+        Ok(())
+    }
 }
 
 /// A made-up 32 × 32 icon for a demo program: a rounded square in a colour
@@ -479,6 +599,7 @@ fn sample(
         display_icon: None,
         is_msi: false,
         is_system: false,
+        store: None,
     }
 }
 
@@ -592,11 +713,57 @@ impl Demo {
         );
         rt.is_system = true;
         apps.push(rt);
+        apps.extend(
+            [
+                (
+                    "Lumen Photos",
+                    "Lumen Labs",
+                    "2026.11.0.0",
+                    "LumenLabs.Photos",
+                    "20261120",
+                ),
+                (
+                    "Skyline Weather",
+                    "Skyline Apps",
+                    "4.12.3.0",
+                    "SkylineApps.Weather",
+                    "20250402",
+                ),
+            ]
+            .map(|(name, publisher, version, pkg, date)| {
+                let full = format!("{pkg}_{version}_x64__demo8wekyb3d");
+                let mut a = InstalledApp::manual(name, Some(publisher), None);
+                a.id = full.clone();
+                a.version = Some(version.into());
+                a.install_date = Some(date.into());
+                a.store = Some(StorePackage {
+                    install_dir: Some(PathBuf::from(format!(
+                        r"C:\Program Files\WindowsApps\{full}"
+                    ))),
+                    full_name: full,
+                    family_name: format!("{pkg}_demo8wekyb3d"),
+                    logo: None,
+                });
+                a
+            }),
+        );
         Self {
             apps: Mutex::new(apps),
             backups: Mutex::new(Vec::new()),
             startup: Mutex::new(demo_startup()),
             cleaned: Mutex::new(Vec::new()),
+            startup_applied: Mutex::new(Vec::new()),
+            registry: {
+                let r = DemoRegistry::default();
+                // Balanced, as on most PCs.
+                *r.power.lock().unwrap() = "381b4222-f694-41f0-9685-ff5bb260df2e".into();
+                r
+            },
+            // A throwaway file, so demo tweaks never mix with real ones.
+            tweak_store: std::env::temp_dir().join(format!(
+                "ferrosweep-demo-tweaks-{}.json",
+                std::process::id()
+            )),
         }
     }
 }
@@ -740,6 +907,47 @@ impl Backend for Demo {
         Some(demo_icon(&app.name))
     }
 
+    fn tweaks(&self) -> Result<Vec<tweaks::Status>> {
+        Ok(tweaks::status(&self.registry, &self.tweak_store))
+    }
+
+    fn apply_tweak(&self, id: &str) -> Result<()> {
+        std::thread::sleep(Duration::from_millis(300));
+        tweaks::apply(&self.registry, &self.tweak_store, id)
+    }
+
+    fn undo_tweak(&self, id: &str) -> Result<()> {
+        std::thread::sleep(Duration::from_millis(300));
+        tweaks::undo(&self.registry, &self.tweak_store, id)
+    }
+
+    fn apply_startup_recommendations(&self, entries: &[startup::Entry]) -> Result<usize> {
+        let mut list = self.startup.lock().unwrap();
+        let mut applied = self.startup_applied.lock().unwrap();
+        for e in entries {
+            for item in list.iter_mut().filter(|x| x.source == e.source) {
+                item.enabled = false;
+                applied.push(item.clone());
+            }
+        }
+        Ok(entries.len())
+    }
+
+    fn revert_startup_recommendations(&self) -> Result<usize> {
+        let mut list = self.startup.lock().unwrap();
+        let applied = std::mem::take(&mut *self.startup_applied.lock().unwrap());
+        for e in &applied {
+            for item in list.iter_mut().filter(|x| x.source == e.source) {
+                item.enabled = true;
+            }
+        }
+        Ok(applied.len())
+    }
+
+    fn startup_revertable(&self) -> usize {
+        self.startup_applied.lock().unwrap().len()
+    }
+
     fn move_to_trash(&self, _path: &Path) -> Result<()> {
         std::thread::sleep(Duration::from_millis(300));
         Ok(())
@@ -833,15 +1041,29 @@ fn demo_leftovers(app: &InstalledApp, level: ScanLevel) -> Vec<Leftover> {
     let publisher = app.publisher.clone().unwrap_or_default();
     let first = folder.split(' ').next().unwrap_or(&folder).to_string();
     let mut items = vec![
-        leftover(
-            Target::Path {
-                path: app.install_location.clone().unwrap_or_default(),
-                is_dir: true,
-            },
-            Confidence::High,
-            "install location",
-            Some(3_481_600),
-        ),
+        match &app.store {
+            Some(pkg) => leftover(
+                Target::Path {
+                    path: PathBuf::from(format!(
+                        r"C:\Users\you\AppData\Local\Packages\{}",
+                        pkg.family_name
+                    )),
+                    is_dir: true,
+                },
+                Confidence::High,
+                "the Store app's data folder",
+                Some(41_943_040),
+            ),
+            None => leftover(
+                Target::Path {
+                    path: app.install_location.clone().unwrap_or_default(),
+                    is_dir: true,
+                },
+                Confidence::High,
+                "install location",
+                Some(3_481_600),
+            ),
+        },
         leftover(
             Target::Path {
                 path: PathBuf::from(format!(r"C:\Users\you\AppData\Roaming\{folder}")),

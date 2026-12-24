@@ -78,8 +78,29 @@ pub struct InstalledApp {
     pub is_msi: bool,
     /// Hidden system component or an update to another product.
     pub is_system: bool,
-    /// The key the entry was read from. `None` for forced (manual) scans.
+    /// The key the entry was read from. `None` for forced (manual) scans
+    /// and Microsoft Store apps.
     pub registry_key: Option<RegPath>,
+    /// Set for Microsoft Store (MSIX/AppX) apps.
+    #[serde(default)]
+    pub store: Option<StorePackage>,
+}
+
+/// A Microsoft Store (MSIX/AppX) package. Windows installs these itself,
+/// into the protected WindowsApps folder, and removes them as a whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorePackage {
+    /// Unique per version and architecture
+    /// (`Contoso.Widgetron_2.1.0.0_x64__8wekyb3d8bbwe`); used to remove it.
+    pub full_name: String,
+    /// Stable across versions (`Contoso.Widgetron_8wekyb3d8bbwe`); names the
+    /// app's data folder under `%LOCALAPPDATA%\Packages`.
+    pub family_name: String,
+    /// Where Windows unpacked it (read-only, managed by Windows).
+    pub install_dir: Option<PathBuf>,
+    /// The app's logo picture, as the package names it (Windows stores
+    /// several sizes next to it, e.g. `Logo.scale-100.png`).
+    pub logo: Option<PathBuf>,
 }
 
 impl InstalledApp {
@@ -100,6 +121,7 @@ impl InstalledApp {
             is_msi: false,
             is_system: false,
             registry_key: None,
+            store: None,
         }
     }
 }
@@ -140,7 +162,7 @@ pub enum RestorePoint {
 }
 
 /// How aggressive the leftover scan is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
 pub enum ScanLevel {
     /// Only items that certainly belong to the app.
     Quick,

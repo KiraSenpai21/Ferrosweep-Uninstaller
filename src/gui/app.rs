@@ -8,7 +8,8 @@ use egui_extras::{Column, TableBuilder};
 use ferrosweep::backup::{Manifest, Report};
 use ferrosweep::model::{Confidence, Hive, Icon, InstalledApp, Leftover, RestorePoint, ScanLevel};
 use ferrosweep::ops::{find_app_for_exe, human_size};
-use ferrosweep::{cleaner, disk, startup};
+use ferrosweep::settings::{ListFilter, Settings, Theme};
+use ferrosweep::{cleaner, disk, startup, tweaks};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -23,7 +24,9 @@ enum Page {
     Programs,
     Startup,
     Disk,
+    Tweaks,
     Backups,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -134,6 +137,9 @@ enum Msg {
     CleanerFound(Vec<cleaner::Found>),
     Cleaned(cleaner::Cleaned),
     Icons(Vec<(String, Icon)>),
+    Tweaks(Result<Vec<tweaks::Status>, String>),
+    /// A tweak was applied or undone; the text says what happened.
+    TweakChanged(Result<String, String>),
 }
 
 /// User actions collected while drawing, applied afterwards.
@@ -166,6 +172,14 @@ enum Action {
     ToggleStartup(Box<startup::Entry>, bool),
     AskRemoveStartup(Box<startup::Entry>),
     RemoveStartup(Box<startup::Entry>),
+    ApplyRecommendations(Vec<startup::Entry>),
+    RevertRecommendations,
+    LoadTweaks,
+    ApplyTweak(&'static str),
+    UndoTweak(&'static str),
+    UndoAllTweaks,
+    ExportCsv,
+    ResetSettings,
     StartDiskScan,
     CancelDiskScan,
     DiskEnter(Vec<String>),
@@ -189,6 +203,19 @@ pub struct FerroApp {
     loading: bool,
     filter: String,
     show_system: bool,
+    list_filter: ListFilter,
+    theme: Theme,
+    /// Backup folder chosen in Settings (empty for the default).
+    backup_dir_text: String,
+    /// The settings as last saved, to notice changes.
+    saved: Settings,
+    /// Set to focus the search box (Ctrl+F).
+    focus_search: bool,
+    /// How many start-up entries "Apply recommendations" switched off.
+    startup_revertable: usize,
+    tweaks: Vec<tweaks::Status>,
+    tweaks_error: Option<String>,
+    tweaks_busy: bool,
     sort: (SortBy, bool),
     selected: Option<String>,
     /// Programs ticked for removal together.
@@ -298,6 +325,12 @@ fn err(e: anyhow::Error) -> String {
 
 impl FerroApp {
     pub fn new(cc: &eframe::CreationContext<'_>, backend: Arc<dyn Backend>) -> Self {
+        let saved = if backend.is_demo() {
+            Settings::default()
+        } else {
+            Settings::load()
+        };
+        cc.egui_ctx.set_theme(theme_preference(saved.theme));
         let ctx = &cc.egui_ctx;
         ctx.global_style_mut(|style| {
             style.spacing.item_spacing = egui::vec2(8.0, 6.0);
@@ -314,13 +347,26 @@ impl FerroApp {
             apps_error: None,
             loading: false,
             filter: String::new(),
-            show_system: false,
+            show_system: saved.show_system,
+            list_filter: saved.list_filter,
+            theme: saved.theme,
+            backup_dir_text: saved
+                .backup_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            focus_search: false,
+            startup_revertable: 0,
+            tweaks: Vec::new(),
+            tweaks_error: None,
+            tweaks_busy: false,
             sort: (SortBy::Name, true),
             selected: None,
             checked: BTreeSet::new(),
-            level: ScanLevel::Standard,
-            quiet: false,
-            restore_point: true,
+            level: saved.scan_level,
+            quiet: saved.quiet,
+            restore_point: saved.restore_point,
+            saved: saved.clone(),
             task: Task::None,
             notes: Vec::new(),
             backups: Vec::new(),
@@ -396,6 +442,25 @@ impl FerroApp {
             p.push(name);
         }
         Some(p)
+    }
+
+    fn load_tweaks(&mut self, ctx: &egui::Context) {
+        self.tweaks_busy = true;
+        self.spawn(ctx, |b, _| Msg::Tweaks(b.tweaks().map_err(err)));
+    }
+
+    /// The settings as they are now in the window.
+    fn current_settings(&self) -> Settings {
+        let dir = self.backup_dir_text.trim();
+        Settings {
+            theme: self.theme,
+            scan_level: self.level,
+            quiet: self.quiet,
+            restore_point: self.restore_point,
+            show_system: self.show_system,
+            list_filter: self.list_filter,
+            backup_dir: (!dir.is_empty()).then(|| PathBuf::from(dir)),
+        }
     }
 
     fn load_startup(&mut self, ctx: &egui::Context) {
@@ -666,6 +731,24 @@ impl FerroApp {
                     }
                     Err(e) => self.startup_error = Some(e),
                 }
+                self.startup_revertable = self.backend.startup_revertable();
+            }
+            Msg::Tweaks(r) => {
+                self.tweaks_busy = false;
+                match r {
+                    Ok(list) => {
+                        self.tweaks = list;
+                        self.tweaks_error = None;
+                    }
+                    Err(e) => self.tweaks_error = Some(e),
+                }
+            }
+            Msg::TweakChanged(r) => {
+                match r {
+                    Ok(text) => self.status = text,
+                    Err(e) => self.finish("The tweak could not be changed", vec![e]),
+                }
+                self.load_tweaks(ctx);
             }
             Msg::StartupChanged(r) => {
                 match r {
@@ -788,13 +871,7 @@ impl FerroApp {
                     }
                 }
             }
-            Action::AskUninstall(apps) => {
-                // Several programs: silent uninstallers save a lot of clicking.
-                if apps.len() > 1 {
-                    self.quiet = true;
-                }
-                self.task = Task::ConfirmUninstall(apps)
-            }
+            Action::AskUninstall(apps) => self.task = Task::ConfirmUninstall(apps),
             Action::Uninstall(apps) => self.begin_uninstall(ctx, apps),
             Action::ContinueWithoutRestorePoint(apps) => {
                 self.notes
@@ -934,6 +1011,137 @@ impl FerroApp {
             }
             Action::OpenPick => self.task = Task::PickIntro,
             Action::LoadStartup => self.load_startup(ctx),
+            Action::ApplyRecommendations(entries) => {
+                self.spawn(ctx, move |b, _| {
+                    Msg::StartupChanged(b.apply_startup_recommendations(&entries).map_err(err).map(
+                        |n| {
+                            format!(
+                                "Switched off {n} start-up entr{}. \"Revert\" turns them back on.",
+                                if n == 1 { "y" } else { "ies" }
+                            )
+                        },
+                    ))
+                });
+            }
+            Action::RevertRecommendations => {
+                self.spawn(ctx, |b, _| {
+                    Msg::StartupChanged(b.revert_startup_recommendations().map_err(err).map(|n| {
+                        format!(
+                            "Turned {n} start-up entr{} back on.",
+                            if n == 1 { "y" } else { "ies" }
+                        )
+                    }))
+                });
+            }
+            Action::LoadTweaks => self.load_tweaks(ctx),
+            Action::ApplyTweak(id) => {
+                self.tweaks_busy = true;
+                self.spawn(ctx, move |b, _| {
+                    let name = tweaks::catalog()
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map_or(id, |t| t.name);
+                    Msg::TweakChanged(
+                        b.apply_tweak(id)
+                            .map_err(err)
+                            .map(|_| format!("Applied: {name}. Undo puts the old settings back.")),
+                    )
+                });
+            }
+            Action::UndoTweak(id) => {
+                self.tweaks_busy = true;
+                self.spawn(ctx, move |b, _| {
+                    let name = tweaks::catalog()
+                        .iter()
+                        .find(|t| t.id == id)
+                        .map_or(id, |t| t.name);
+                    Msg::TweakChanged(
+                        b.undo_tweak(id)
+                            .map_err(err)
+                            .map(|_| format!("Undone: {name}. The previous settings are back.")),
+                    )
+                });
+            }
+            Action::UndoAllTweaks => {
+                let ids: Vec<&'static str> = self
+                    .tweaks
+                    .iter()
+                    .filter(|s| s.undoable)
+                    .map(|s| s.tweak.id)
+                    .collect();
+                self.tweaks_busy = true;
+                self.spawn(ctx, move |b, _| {
+                    let mut errors = Vec::new();
+                    for id in ids.iter().rev() {
+                        if let Err(e) = b.undo_tweak(id) {
+                            errors.push(format!("{id}: {e:#}"));
+                        }
+                    }
+                    Msg::TweakChanged(if errors.is_empty() {
+                        Ok(format!(
+                            "Undid {} tweak(s); the previous settings are back.",
+                            ids.len()
+                        ))
+                    } else {
+                        Err(errors.join("\n"))
+                    })
+                });
+            }
+            Action::ExportCsv => {
+                let visible: Vec<InstalledApp> = self
+                    .visible_apps()
+                    .into_iter()
+                    .map(|i| self.apps[i].clone())
+                    .collect();
+                let csv = ferrosweep::ops::programs_csv(&visible);
+                let folder = std::env::var_os("USERPROFILE")
+                    .or_else(|| std::env::var_os("HOME"))
+                    .map(|h| PathBuf::from(h).join("Documents"))
+                    .filter(|d| d.is_dir())
+                    .unwrap_or_else(std::env::temp_dir);
+                let path = folder.join(format!(
+                    "Ferrosweep programs {}.csv",
+                    format_unix(now_unix()).get(..10).unwrap_or("list")
+                ));
+                if self.backend.is_demo() {
+                    self.finish(
+                        "Export list",
+                        vec![format!(
+                            "In demo mode nothing is saved. A real export would go to {}.",
+                            path.display()
+                        )],
+                    );
+                } else {
+                    // A byte order mark so Excel reads names with accents correctly.
+                    match std::fs::write(
+                        &path,
+                        [b"\xEF\xBB\xBF".as_slice(), csv.as_bytes()].concat(),
+                    ) {
+                        Ok(()) => {
+                            self.finish(
+                                "List exported",
+                                vec![format!("{} programs saved to {}. Open it with Excel or any spreadsheet app.", visible.len(), path.display())],
+                            );
+                            open_folder(&folder);
+                        }
+                        Err(e) => self.finish(
+                            "Could not export the list",
+                            vec![format!("{}: {e}", path.display())],
+                        ),
+                    }
+                }
+            }
+            Action::ResetSettings => {
+                let d = Settings::default();
+                self.theme = d.theme;
+                self.level = d.scan_level;
+                self.quiet = d.quiet;
+                self.restore_point = d.restore_point;
+                self.show_system = d.show_system;
+                self.list_filter = d.list_filter;
+                self.backup_dir_text.clear();
+                self.status = "Settings reset to their defaults.".into();
+            }
             Action::StartDiskScan => {
                 let Some(root) = self.disk_roots.get(self.disk_root_pick).cloned() else {
                     return;
@@ -1052,6 +1260,11 @@ impl FerroApp {
             .filter(|&i| {
                 let a = &self.apps[i];
                 (self.show_system || !a.is_system)
+                    && match self.list_filter {
+                        ListFilter::All => true,
+                        ListFilter::Desktop => a.store.is_none(),
+                        ListFilter::Store => a.store.is_some(),
+                    }
                     && (f.is_empty()
                         || a.name.to_lowercase().contains(&f)
                         || a.publisher
@@ -1096,7 +1309,9 @@ impl FerroApp {
                 (Page::Programs, "Programs"),
                 (Page::Startup, "Startup"),
                 (Page::Disk, "Disk"),
+                (Page::Tweaks, "Tweaks"),
                 (Page::Backups, "Backups"),
+                (Page::Settings, "Settings"),
             ] {
                 if ui.selectable_label(self.page == page, RichText::new(label).size(15.0)).clicked() {
                     self.page = page;
@@ -1108,6 +1323,9 @@ impl FerroApp {
                     }
                     if page == Page::Disk && self.disk_roots.is_empty() {
                         self.disk_roots = self.backend.disk_roots();
+                    }
+                    if page == Page::Tweaks {
+                        actions.push(Action::LoadTweaks);
                     }
                 }
             }
@@ -1180,6 +1398,7 @@ impl FerroApp {
                     match app.registry_key.as_ref().map(|k| k.hive) {
                         Some(Hive::LocalMachine) => "All users".into(),
                         Some(Hive::CurrentUser) => "This user".into(),
+                        None if app.store.is_some() => "This user".into(),
                         None => dash(),
                     },
                 );
@@ -1192,12 +1411,17 @@ impl FerroApp {
                 );
                 row(
                     "Installer",
-                    if app.is_msi {
+                    if app.store.is_some() {
+                        "Microsoft Store app".into()
+                    } else if app.is_msi {
                         "Windows Installer (MSI)".into()
                     } else {
                         "Own uninstaller".into()
                     },
                 );
+                if let Some(pkg) = &app.store {
+                    row("Package", pkg.family_name.clone());
+                }
                 row(
                     "Registry",
                     app.registry_key
@@ -1261,12 +1485,21 @@ impl FerroApp {
 
     fn programs_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.horizontal(|ui| {
-            ui.add(
+            let search = ui.add(
                 egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Search programs or publishers")
+                    .hint_text("Search (Ctrl+F)")
                     .desired_width(230.0),
             );
-            ui.checkbox(&mut self.show_system, "Show system components");
+            if std::mem::take(&mut self.focus_search) {
+                search.request_focus();
+            }
+            egui::ComboBox::from_id_salt("list_filter")
+                .selected_text(filter_label(self.list_filter))
+                .show_ui(ui, |ui| {
+                    for f in [ListFilter::All, ListFilter::Desktop, ListFilter::Store] {
+                        ui.selectable_value(&mut self.list_filter, f, filter_label(f));
+                    }
+                });
             if ui.button("Refresh").clicked() {
                 actions.push(Action::Refresh);
             }
@@ -1300,17 +1533,28 @@ impl FerroApp {
                 ui.label(
                     RichText::new("Tick several programs to uninstall them in one go.").weak(),
                 );
-                return;
+            } else {
+                if primary_button(ui, &format!("Uninstall {} ticked", picked.len())).clicked() {
+                    actions.push(Action::AskUninstall(picked.clone()));
+                }
+                if ui.button("Untick all").clicked() {
+                    actions.push(Action::SetChecked(
+                        picked.iter().map(app_key).collect(),
+                        false,
+                    ));
+                }
             }
-            if primary_button(ui, &format!("Uninstall {} ticked", picked.len())).clicked() {
-                actions.push(Action::AskUninstall(picked.clone()));
-            }
-            if ui.button("Untick all").clicked() {
-                actions.push(Action::SetChecked(
-                    picked.iter().map(app_key).collect(),
-                    false,
-                ));
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .button("Export list…")
+                    .on_hover_text(
+                        "Save the programs shown as a spreadsheet (CSV) in your Documents folder",
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::ExportCsv);
+                }
+            });
         });
         ui.add_space(4.0);
         if let Some(e) = &self.apps_error {
@@ -1404,6 +1648,17 @@ impl FerroApp {
                     });
                     row.col(|ui| {
                         app_badge(ui, self.icons.get(&key), &a.name, 18.0);
+                        if a.store.is_some() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("Store")
+                                        .small()
+                                        .color(Color32::from_rgb(0x4C, 0x8B, 0xF5)),
+                                )
+                                .selectable(false),
+                            )
+                            .on_hover_text("Microsoft Store app: removed by Windows itself");
+                        }
                         ui.add(egui::Label::new(&a.name).truncate().selectable(false));
                     });
                     row.col(|ui| {
@@ -1490,6 +1745,7 @@ impl FerroApp {
             ui.colored_label(ERROR, format!("Could not read the start-up entries: {e}"));
             return;
         }
+        self.startup_recommendations(ui, actions);
         let available = ui.available_height();
         TableBuilder::new(ui)
             .id_salt("startup")
@@ -1897,6 +2153,345 @@ impl FerroApp {
                     });
                 }
             });
+    }
+
+    /// Entries that usually don't need to start with Windows, with one-click
+    /// apply and revert.
+    fn startup_recommendations(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let recs: Vec<(&startup::Entry, &str)> = self
+            .startup
+            .iter()
+            .filter_map(|e| startup::recommendation(e).map(|why| (e, why)))
+            .collect();
+        if recs.is_empty() && self.startup_revertable == 0 {
+            return;
+        }
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Recommendations").strong());
+                if recs.is_empty() {
+                    ui.label(RichText::new("Nothing else to switch off.").weak());
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} entr{} usually don't need to start with Windows",
+                            recs.len(),
+                            if recs.len() == 1 { "y" } else { "ies" }
+                        ))
+                        .weak(),
+                    );
+                    if primary_button(ui, &format!("Switch off all {}", recs.len()))
+                        .on_hover_text("They stay installed and can be turned back on with Revert")
+                        .clicked()
+                    {
+                        actions.push(Action::ApplyRecommendations(
+                            recs.iter().map(|(e, _)| (*e).clone()).collect(),
+                        ));
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        self.startup_revertable > 0,
+                        egui::Button::new(format!("Revert ({})", self.startup_revertable)),
+                    )
+                    .on_hover_text("Turn back on everything switched off from here")
+                    .clicked()
+                {
+                    actions.push(Action::RevertRecommendations);
+                }
+            });
+            egui::ScrollArea::vertical()
+                .id_salt("recs")
+                .max_height(130.0)
+                .show(ui, |ui| {
+                    for (e, why) in &recs {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Switch off").clicked() {
+                                actions.push(Action::ApplyRecommendations(vec![(*e).clone()]));
+                            }
+                            ui.label(RichText::new(e.name.as_str()).strong());
+                            ui.label(RichText::new(*why).weak());
+                        });
+                    }
+                });
+        });
+        ui.add_space(6.0);
+    }
+
+    fn tweaks_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.label("Common Windows settings that make a PC quicker or more private. Each one saves the settings it changes first, so Undo puts them back exactly.");
+        ui.horizontal(|ui| {
+            if ui.button("Refresh").clicked() {
+                actions.push(Action::LoadTweaks);
+            }
+            let undoable = self.tweaks.iter().filter(|s| s.undoable).count();
+            if ui
+                .add_enabled(
+                    undoable > 0 && !self.tweaks_busy,
+                    egui::Button::new(format!("Undo all ({undoable})")),
+                )
+                .on_hover_text("Put back the previous settings of every tweak applied here")
+                .clicked()
+            {
+                actions.push(Action::UndoAllTweaks);
+            }
+            if self.tweaks_busy {
+                ui.spinner();
+            }
+        });
+        ui.add_space(4.0);
+        if let Some(e) = &self.tweaks_error {
+            ui.colored_label(ERROR, e.as_str());
+            return;
+        }
+        let elevated = self.elevated;
+        let busy = self.tweaks_busy;
+        egui::ScrollArea::vertical()
+            .id_salt("tweaks")
+            .show(ui, |ui| {
+                for cat in [
+                    tweaks::Category::Performance,
+                    tweaks::Category::Privacy,
+                    tweaks::Category::Explorer,
+                ] {
+                    let rows: Vec<&tweaks::Status> = self
+                        .tweaks
+                        .iter()
+                        .filter(|s| s.tweak.category == cat)
+                        .collect();
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(cat.label()).size(16.0).strong());
+                    for s in rows {
+                        let t = s.tweak;
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(t.name).strong());
+                                let (text, color) = match s.state {
+                                    tweaks::State::Applied => {
+                                        ("Applied", confidence_color(Confidence::High))
+                                    }
+                                    tweaks::State::Partly => {
+                                        ("Partly applied", confidence_color(Confidence::Medium))
+                                    }
+                                    tweaks::State::NotApplied => {
+                                        ("Not applied", confidence_color(Confidence::Low))
+                                    }
+                                };
+                                ui.label(RichText::new(text).small().color(color));
+                                ui.label(
+                                    RichText::new(format!("Takes effect {}", t.applies))
+                                        .small()
+                                        .weak(),
+                                );
+                                if t.needs_admin {
+                                    ui.label(
+                                        RichText::new("needs administrator")
+                                            .small()
+                                            .color(confidence_color(Confidence::Medium)),
+                                    );
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if s.undoable
+                                        && ui
+                                            .add_enabled(!busy, egui::Button::new("Undo"))
+                                            .clicked()
+                                    {
+                                        actions.push(Action::UndoTweak(t.id));
+                                    }
+                                    let can = !busy && (elevated || !t.needs_admin);
+                                    if s.state != tweaks::State::Applied {
+                                        let resp = ui.add_enabled(
+                                            can,
+                                            egui::Button::new(
+                                                RichText::new("Apply").color(Color32::WHITE),
+                                            )
+                                            .fill(ACCENT),
+                                        );
+                                        let resp = if t.needs_admin && !elevated {
+                                            resp.on_disabled_hover_text(
+                                                "Restart Ferrosweep as administrator to apply this",
+                                            )
+                                        } else {
+                                            resp
+                                        };
+                                        if resp.clicked() {
+                                            actions.push(Action::ApplyTweak(t.id));
+                                        }
+                                    } else if !s.undoable {
+                                        ui.label(
+                                            RichText::new("Already set (not by Ferrosweep)")
+                                                .small()
+                                                .weak(),
+                                        );
+                                    }
+                                });
+                            });
+                            ui.add(egui::Label::new(RichText::new(t.description).weak()).wrap());
+                        });
+                    }
+                }
+            });
+    }
+
+    fn settings_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        if self.backend.is_demo() {
+            ui.colored_label(
+                Color32::from_rgb(0x4C, 0x8B, 0xF5),
+                "Demo mode: settings work but aren't saved.",
+            );
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("settings")
+            .show(ui, |ui| {
+                let section = |ui: &mut egui::Ui, title: &str| {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(title).size(16.0).strong());
+                    ui.add_space(2.0);
+                };
+                section(ui, "Appearance");
+                ui.horizontal(|ui| {
+                    ui.label("Theme:");
+                    for (t, label) in [
+                        (Theme::System, "Same as Windows"),
+                        (Theme::Light, "Light"),
+                        (Theme::Dark, "Dark"),
+                    ] {
+                        ui.radio_value(&mut self.theme, t, label);
+                    }
+                });
+
+                section(ui, "Uninstalling");
+                ui.horizontal(|ui| {
+                    ui.label("Leftover scan:");
+                    egui::ComboBox::from_id_salt("settings_level")
+                        .selected_text(level_label(self.level))
+                        .show_ui(ui, |ui| {
+                            for l in [ScanLevel::Quick, ScanLevel::Standard, ScanLevel::Deep] {
+                                ui.selectable_value(&mut self.level, l, level_label(l));
+                            }
+                        });
+                });
+                ui.checkbox(
+                    &mut self.restore_point,
+                    "Create a System Restore point before uninstalling",
+                );
+                ui.checkbox(
+                    &mut self.quiet,
+                    "Run uninstallers silently when the program supports it",
+                );
+
+                section(ui, "Programs list");
+                ui.checkbox(&mut self.show_system, "Show system components and updates");
+                ui.horizontal(|ui| {
+                    ui.label("Show:");
+                    for f in [ListFilter::All, ListFilter::Desktop, ListFilter::Store] {
+                        ui.radio_value(&mut self.list_filter, f, filter_label(f));
+                    }
+                });
+
+                section(ui, "Backups");
+                ui.label(
+                    RichText::new("Everything Ferrosweep removes is backed up here first.").weak(),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Folder:");
+                    let default = ferrosweep::backup::backup_root();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.backup_dir_text)
+                            .hint_text(default.display().to_string())
+                            .desired_width(420.0),
+                    );
+                    if ui.button("Use default").clicked() {
+                        self.backup_dir_text.clear();
+                    }
+                    if ui.button("Open").clicked() {
+                        let dir = if self.backup_dir_text.trim().is_empty() {
+                            default
+                        } else {
+                            PathBuf::from(self.backup_dir_text.trim())
+                        };
+                        let _ = std::fs::create_dir_all(&dir);
+                        actions.push(Action::OpenFolder(dir));
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "Existing backups stay where they are; new ones go to the folder set here.",
+                    )
+                    .small()
+                    .weak(),
+                );
+
+                section(ui, "Keyboard shortcuts");
+                for (keys, what) in [
+                    ("Ctrl+F", "search the Programs list"),
+                    ("F5", "refresh the current page"),
+                    ("Delete", "uninstall the selected program"),
+                    ("Esc", "close a dialog"),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(keys).strong().monospace());
+                        ui.label(what);
+                    });
+                }
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Reset to defaults").clicked() {
+                        actions.push(Action::ResetSettings);
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "Saved in {}",
+                            ferrosweep::settings::config_dir().display()
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                });
+            });
+    }
+
+    /// Keyboard shortcuts, when no dialog is open.
+    fn shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        if !matches!(self.task, Task::None) {
+            return;
+        }
+        let typing = ctx.egui_wants_keyboard_input();
+        let (find, refresh, delete) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::F),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::F5),
+                !typing && i.consume_key(egui::Modifiers::NONE, egui::Key::Delete),
+            )
+        });
+        if find {
+            self.page = Page::Programs;
+            self.focus_search = true;
+        }
+        if refresh {
+            actions.push(match self.page {
+                Page::Startup => Action::LoadStartup,
+                Page::Tweaks => Action::LoadTweaks,
+                Page::Backups => Action::LoadBackups,
+                Page::Disk => Action::MeasureCleaner,
+                _ => Action::Refresh,
+            });
+        }
+        if delete && self.page == Page::Programs {
+            if let Some(app) = self
+                .selected
+                .as_ref()
+                .and_then(|k| self.apps.iter().find(|a| app_key(a) == *k))
+            {
+                actions.push(Action::AskUninstall(vec![app.clone()]));
+            }
+        }
     }
 
     fn backups_page(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -2410,6 +3005,29 @@ fn draw_treemap<'a>(
     }
 }
 
+fn filter_label(f: ListFilter) -> &'static str {
+    match f {
+        ListFilter::All => "All programs",
+        ListFilter::Desktop => "Desktop programs",
+        ListFilter::Store => "Store apps",
+    }
+}
+
+fn theme_preference(t: Theme) -> egui::ThemePreference {
+    match t {
+        Theme::System => egui::ThemePreference::System,
+        Theme::Light => egui::ThemePreference::Light,
+        Theme::Dark => egui::ThemePreference::Dark,
+    }
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// A program's icon, or (without one) its first letter on a coloured tile.
 fn app_badge(ui: &mut egui::Ui, icon: Option<&egui::TextureHandle>, name: &str, size: f32) {
     if let Some(tex) = icon {
@@ -2520,10 +3138,26 @@ impl eframe::App for FerroApp {
             Page::Startup => self.startup_page(ui, &mut actions),
             Page::Disk => self.disk_page(ui, &mut actions),
             Page::Backups => self.backups_page(ui, &mut actions),
+            Page::Settings => self.settings_page(ui, &mut actions),
+            Page::Tweaks => self.tweaks_page(ui, &mut actions),
         });
         self.dialog(&ctx, &mut actions);
+        self.shortcuts(&ctx, &mut actions);
         for a in actions {
             self.apply(&ctx, a);
+        }
+        // Remember settings as they change.
+        let now = self.current_settings();
+        if now != self.saved {
+            if now.theme != self.saved.theme {
+                ctx.set_theme(theme_preference(now.theme));
+            }
+            if !self.backend.is_demo() {
+                if let Err(e) = now.save() {
+                    self.status = format!("Could not save the settings: {e:#}");
+                }
+            }
+            self.saved = now;
         }
     }
 }

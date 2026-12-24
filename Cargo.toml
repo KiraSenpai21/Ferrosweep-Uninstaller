@@ -1,6 +1,6 @@
 [package]
 name = "ferrosweep"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "A fast, thorough program uninstaller for Windows that also cleans up leftover files and registry entries"
@@ -27,6 +27,7 @@ path = "src/main.rs"
 
 
 [target.'cfg(windows)'.dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_System_Console", "Win32_Graphics_Gdi"] }
 winreg = "0.55"
 

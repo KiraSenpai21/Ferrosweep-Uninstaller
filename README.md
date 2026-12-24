@@ -8,9 +8,11 @@ Most uninstallers leave things behind: settings in `AppData`, caches in
 uninstaller, then scans for what is left and removes it — with a backup, so
 any removal can be undone.
 
-It also has a **Startup manager** (see and switch off what starts with
-Windows) and a **Disk** tab (see what fills your drive, and clear out
-temporary files and caches in one click).
+It handles desktop programs and **Microsoft Store apps**, and also has a
+**Startup manager** (with recommendations of what can stop starting with
+Windows), a **Disk** tab (see what fills your drive, and clear out temporary
+files and caches in one click) and a **Tweaks** page (Windows settings for
+speed and privacy, each undoable).
 
 ![Ferrosweep reviewing the leftovers of an uninstalled program](docs/screenshot.png)
 
@@ -18,10 +20,28 @@ Ferrosweep is a single program, `ferrosweep.exe`: double-click it to open
 the app, or give it a command in a terminal (`ferrosweep uninstall …`) for
 scripting.
 
+## Installing
+
+Each release has two ways to get it:
+
+- **`Ferrosweep-Setup-<version>.exe`** installs Ferrosweep into
+  `Program Files`, adds it to the Start menu (and, if you like, the desktop)
+  and to Windows' list of installed programs, with an uninstaller. Running a
+  newer setup over it upgrades it in place. Silent install:
+  `Ferrosweep-Setup-<version>.exe /S` (add `/D=C:\Some\Folder` last to choose
+  the folder).
+- **`ferrosweep.exe`** on its own is the portable version: put it anywhere and
+  run it, nothing is installed.
+
+Both are the same program. Settings live in `%APPDATA%\Ferrosweep`, backups
+in `%LOCALAPPDATA%\Ferrosweep\backups`; uninstalling keeps your backups
+unless you tick the box to delete them.
+
 ## Features
 
 - **Lists installed programs** from every place Windows records them
-  (machine-wide and per-user, 64- and 32-bit).
+  (machine-wide and per-user, 64- and 32-bit), and **Microsoft Store apps**,
+  each with its own icon.
 - **Runs the program's own uninstaller**, silently where the program
   supports it. MSI "modify" commands are turned into real uninstalls.
 - **Creates a System Restore point first** (on by default), so Windows can be
@@ -60,6 +80,20 @@ scripting.
 - **Quick cleaner**: temporary files, crash dumps, thumbnail and shader
   caches, Windows Update downloads, browser caches and the Recycle Bin, with
   sizes shown before anything is deleted.
+- **Startup recommendations**: entries that usually don't need to start with
+  Windows (updaters, game launchers, chat apps, helpers, programs that are
+  gone) are pointed out with a reason; switch them off in one click and
+  **Revert** turns them back on. Security, driver, sync, VPN and input tools
+  are never suggested.
+- **Tweaks**: well-known Windows settings that make a PC quicker or more
+  private (start-up delay, menus, background apps, Game Bar recording,
+  visual effects, power plan, advertising ID, suggestions, web results in
+  Start, telemetry, file extensions and more). Each saves the exact settings
+  it changes first, and **Undo** puts them back.
+- **Settings** that are remembered: theme (light, dark or as Windows), default
+  scan level, silent uninstall, restore point, what the list shows, and the
+  backup folder.
+- **Export** the program list to a spreadsheet (CSV).
 - **Fast**: self-contained executables with no runtime to install; folders
   are scanned in parallel and slow work never freezes the window.
 
@@ -69,9 +103,12 @@ Start `ferrosweep.exe`. Programs installed for all users need
 administrator rights: if Ferrosweep was not started as administrator, the
 top bar offers **Restart as administrator**.
 
-- **Programs** lists everything installed, each with its own icon. Search by
-  name or publisher, sort by clicking a column header, and select a program
-  to see its details.
+- **Programs** lists everything installed, each with its own icon; Store apps
+  are tagged **Store**. Search by name or publisher (**Ctrl+F**), choose what
+  to show (all, desktop programs or Store apps), sort by clicking a column
+  header, and select a program to see its details. **Delete** uninstalls the
+  selected program, **F5** refreshes. **Export list…** saves the list as a
+  spreadsheet in your Documents folder.
 - **Uninstall** (or double-click a program) runs its uninstaller, then shows
   the leftovers it found. Tick what to remove and click **Remove**.
 - **Several at once**: tick the boxes beside several programs, then click
@@ -88,6 +125,9 @@ top bar offers **Restart as administrator**.
 - **Startup** lists everything that starts with Windows. Untick an entry to
   stop it starting (it stays installed); **Remove** deletes it after a
   backup. "Program missing" marks entries left behind by removed programs.
+  **Recommendations** above the list point out entries that usually don't
+  need to start with Windows, with the reason; **Switch off** one or all of
+  them, and **Revert** turns them back on.
 - **Disk → Disk usage**: pick a drive and click **Scan**. The list shows the
   biggest folders and files first; the map on the right shows the same as
   rectangles sized by space used (several levels deep, files coloured by
@@ -97,7 +137,13 @@ top bar offers **Restart as administrator**.
 - **Disk → Quick cleaner** measures each kind of junk. The safe ones are
   ticked; browser caches, Windows Update downloads and the Recycle Bin are
   yours to tick. **Clean** deletes the ticked ones after a confirmation.
+- **Tweaks** lists the Windows tweaks by kind (performance, privacy,
+  Explorer), each with what it does, its trade-off, whether it is applied
+  and when it takes effect. **Apply** one, and **Undo** (or **Undo all**)
+  puts the previous settings back. Tweaks marked "needs administrator"
+  change settings for the whole PC.
 - **Backups** lists every cleanup; **Restore** undoes one.
+- **Settings** holds the remembered preferences and the backup folder.
 
 To look around the interface without touching your system (on any OS), run
 `ferrosweep --demo`: it shows sample programs and changes nothing.
@@ -126,6 +172,11 @@ ferrosweep force <NAME> [--publisher P] [--path DIR]
                                             remove traces of a removed program
 ferrosweep startup [list|disable|enable|remove <NAME>]
                                             manage what starts with Windows
+ferrosweep startup recommend|apply-recommended|revert
+                                            what needn't start with Windows
+ferrosweep tweaks [list|apply <ID>|undo <ID>|undo-all]
+                                            Windows tweaks, each undoable
+ferrosweep list --csv                       the program list for a spreadsheet
 ferrosweep disk [PATH] [--depth N]          show what takes up space
 ferrosweep clean [--only IDS] [--all] [--dry-run]
                                             delete temporary files and caches
@@ -260,6 +311,30 @@ frees the space), which is why everything is measured and confirmed first.
 
 ![The Disk tab: a scanned drive as a list and a treemap](docs/disk.png)
 
+**Microsoft Store apps** are listed through Windows' own package manager
+(frameworks and language packs are left out; Windows' own packages count as
+system components). They are removed the way the Settings app does it
+(`Remove-AppxPackage`), and their data folder under
+`%LOCALAPPDATA%\Packages` is offered as a leftover if Windows leaves it. The
+`WindowsApps` folder where Windows keeps them, and everything in it, is never
+touched.
+
+**Tweaks** each change a few registry values (or, for the power plan, the
+active plan). Before applying one, Ferrosweep saves the exact previous value
+of each (or notes that it didn't exist) in `%APPDATA%\Ferrosweep\tweaks.json`;
+**Undo** writes those back (and deletes values that didn't exist before).
+A tweak that was already set outside Ferrosweep shows as such and can't be
+"undone", because there is nothing known to go back to.
+
+**Startup recommendations** come from a list of kinds of programs that rarely
+need to start with Windows, checked against each entry's name and command,
+with a stricter list of programs that are never suggested. Switching off
+works like unticking (Task Manager's switch), and the entries switched off
+are remembered in `%APPDATA%\Ferrosweep`, so **Revert** turns exactly those
+back on.
+
+![The Tweaks page](docs/tweaks.png)
+
 ## Building
 
 ```bash
@@ -277,8 +352,14 @@ rustup target add x86_64-pc-windows-gnu
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-Tests run on any OS (`cargo test`); CI also runs an end-to-end batch
-uninstall-and-restore test on Windows (`scripts/e2e.ps1`).
+The installer is built with NSIS 3 from `installer/ferrosweep.nsi`:
+`scripts/build-installer.ps1 -Exe target\release\ferrosweep.exe -Out Ferrosweep-Setup.exe`
+(it installs NSIS with Chocolatey if needed).
+
+Tests run on any OS (`cargo test`); CI also runs an end-to-end test on
+Windows (`scripts/e2e.ps1`: batch uninstall and restore, Store apps,
+startup, tweaks, disk and cleaner) and an install-and-uninstall test of the
+setup (`scripts/e2e-installer.ps1`).
 
 The icon is drawn by `scripts/make_icon.py` (needs Pillow).
 

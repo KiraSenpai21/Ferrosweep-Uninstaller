@@ -103,6 +103,10 @@ pub fn app_icon(_app: &InstalledApp, _size: u32) -> Option<crate::model::Icon> {
     None
 }
 
+pub fn untouchable_dirs() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 pub fn list_startup() -> Result<Vec<crate::startup::Entry>> {
     bail!(UNSUPPORTED)
 }

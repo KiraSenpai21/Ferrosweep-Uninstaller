@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use ferrosweep::matcher::AppMatcher;
 use ferrosweep::model::{Confidence, Hive, InstalledApp, Leftover, RestorePoint, ScanLevel};
 use ferrosweep::ops::{find_leftovers, find_leftovers_many, human_size, installed_apps};
-use ferrosweep::{backup, cleaner, cmdline, disk, leftovers, platform, startup};
+use ferrosweep::{backup, cleaner, cmdline, disk, leftovers, platform, startup, tweaks};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -34,6 +34,9 @@ enum Cmd {
         /// Print JSON instead of a table.
         #[arg(long)]
         json: bool,
+        /// Print CSV (for a spreadsheet) instead of a table.
+        #[arg(long, conflicts_with = "json")]
+        csv: bool,
     },
     /// Show everything known about one program.
     Info { app: String },
@@ -83,6 +86,12 @@ enum Cmd {
     Startup {
         #[command(subcommand)]
         action: Option<StartupCmd>,
+    },
+    /// Windows settings that make a PC quicker or more private, each
+    /// undoable.
+    Tweaks {
+        #[command(subcommand)]
+        action: Option<TweaksCmd>,
     },
     /// Show what takes up space on a drive or in a folder.
     Disk {
@@ -135,6 +144,24 @@ enum StartupCmd {
         #[arg(short, long)]
         yes: bool,
     },
+    /// Show entries that usually don't need to start with Windows.
+    Recommend,
+    /// Switch off every recommended entry (undo with `startup revert`).
+    ApplyRecommended,
+    /// Turn back on what `apply-recommended` switched off.
+    Revert,
+}
+
+#[derive(Subcommand)]
+enum TweaksCmd {
+    /// List the tweaks and whether each is applied (the default).
+    List,
+    /// Apply a tweak, saving the settings it changes first.
+    Apply { id: String },
+    /// Put back the settings a tweak changed.
+    Undo { id: String },
+    /// Undo every tweak applied with Ferrosweep.
+    UndoAll,
 }
 
 #[derive(clap::Args)]
@@ -169,7 +196,12 @@ pub fn main() {
 
 fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Cmd::List { filter, all, json } => cmd_list(filter, all, json),
+        Cmd::List {
+            filter,
+            all,
+            json,
+            csv,
+        } => cmd_list(filter, all, json, csv),
         Cmd::Info { app } => cmd_info(&app),
         Cmd::Uninstall {
             apps,
@@ -192,6 +224,7 @@ fn run(cli: Cli) -> Result<()> {
             opts,
         } => cmd_force(&name, publisher.as_deref(), path, &opts),
         Cmd::Startup { action } => cmd_startup(action.unwrap_or(StartupCmd::List { json: false })),
+        Cmd::Tweaks { action } => cmd_tweaks(action.unwrap_or(TweaksCmd::List)),
         Cmd::Disk { path, depth, top } => cmd_disk(path, depth, top),
         Cmd::Clean {
             only,
@@ -404,7 +437,7 @@ fn clean_many(apps: &[InstalledApp], opts: &CleanOpts) -> Result<()> {
 
 // ---------------------------------------------------------------- commands
 
-fn cmd_list(filter: Option<String>, all: bool, json: bool) -> Result<()> {
+fn cmd_list(filter: Option<String>, all: bool, json: bool, csv: bool) -> Result<()> {
     let mut apps = installed_apps(all)?;
     if let Some(f) = filter {
         let f = f.to_lowercase();
@@ -417,6 +450,10 @@ fn cmd_list(filter: Option<String>, all: bool, json: bool) -> Result<()> {
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&apps)?);
+        return Ok(());
+    }
+    if csv {
+        print!("{}", ferrosweep::ops::programs_csv(&apps));
         return Ok(());
     }
     println!(
@@ -466,13 +503,19 @@ fn cmd_info(query: &str) -> Result<()> {
         "Windows Installer: {}",
         if app.is_msi { "yes" } else { "no" }
     );
+    if let Some(pkg) = &app.store {
+        println!("Store app:        yes (package {})", pkg.family_name);
+    }
     if let Some(k) = &app.registry_key {
         println!("Registry entry:   {k}");
     }
     match platform::app_icon(&app, 32) {
         Some(icon) => {
             let visible = icon.rgba.chunks(4).filter(|p| p[3] > 0).count();
-            println!("Icon:             {} x {} pixels, {visible} visible", icon.width, icon.height);
+            println!(
+                "Icon:             {} x {} pixels, {visible} visible",
+                icon.width, icon.height
+            );
         }
         None => println!("Icon:             -"),
     }
@@ -728,6 +771,64 @@ fn cmd_startup(action: StartupCmd) -> Result<()> {
             platform::set_startup_enabled(&e, true)?;
             println!("{} will start with Windows again.", e.name);
         }
+        StartupCmd::Recommend => {
+            let recs: Vec<_> = entries
+                .iter()
+                .filter_map(|e| startup::recommendation(e).map(|why| (e, why)))
+                .collect();
+            if recs.is_empty() {
+                println!("Nothing to recommend: everything that starts with Windows looks needed.");
+            }
+            for (e, why) in &recs {
+                println!("{}  ({})\n    {why}", e.name, e.location());
+            }
+            let pending = startup::load_applied().len();
+            if pending > 0 {
+                println!("\n{pending} entr(ies) switched off earlier can be turned back on with `ferrosweep startup revert`.");
+            }
+        }
+        StartupCmd::ApplyRecommended => {
+            let recs: Vec<startup::Entry> = entries
+                .iter()
+                .filter(|e| startup::recommendation(e).is_some())
+                .cloned()
+                .collect();
+            let mut done = startup::load_applied();
+            let mut count = 0;
+            for e in &recs {
+                match platform::set_startup_enabled(e, false) {
+                    Ok(()) => {
+                        println!("Switched off {}.", e.name);
+                        done.push(startup::Entry {
+                            enabled: false,
+                            ..e.clone()
+                        });
+                        count += 1;
+                    }
+                    Err(err) => println!("Could not switch off {}: {err:#}", e.name),
+                }
+            }
+            startup::save_applied(&done)?;
+            println!("{count} entr(ies) switched off. Undo with `ferrosweep startup revert`.");
+        }
+        StartupCmd::Revert => {
+            let mut left = Vec::new();
+            let mut count = 0;
+            for e in startup::load_applied() {
+                match platform::set_startup_enabled(&e, true) {
+                    Ok(()) => {
+                        println!("Turned {} back on.", e.name);
+                        count += 1;
+                    }
+                    Err(err) => {
+                        println!("Could not turn {} back on: {err:#}", e.name);
+                        left.push(e);
+                    }
+                }
+            }
+            startup::save_applied(&left)?;
+            println!("{count} entr(ies) turned back on.");
+        }
         StartupCmd::Remove { name, yes } => {
             let e = one_startup_entry(&entries, &name)?;
             let item = e
@@ -864,6 +965,58 @@ fn cmd_clean(only: &[String], all: bool, dry_run: bool, yes: bool) -> Result<()>
             "{} files were in use or protected and were left alone.",
             freed.skipped
         );
+    }
+    Ok(())
+}
+
+fn cmd_tweaks(action: TweaksCmd) -> Result<()> {
+    let sys = tweaks::system().context("tweaks change Windows settings, so they need Windows")?;
+    let store = tweaks::default_store();
+    match action {
+        TweaksCmd::List => {
+            for s in tweaks::status(&*sys, &store) {
+                let state = match s.state {
+                    tweaks::State::Applied if s.undoable => "applied (undoable)",
+                    tweaks::State::Applied => "already set",
+                    tweaks::State::Partly => "partly applied",
+                    tweaks::State::NotApplied => "not applied",
+                };
+                let admin = if s.tweak.needs_admin {
+                    ", needs administrator"
+                } else {
+                    ""
+                };
+                println!(
+                    "{:<22} {:<20} {} ({}{admin})",
+                    s.tweak.id,
+                    state,
+                    s.tweak.name,
+                    s.tweak.category.label()
+                );
+            }
+            println!("\nApply one with `ferrosweep tweaks apply <ID>`; undo with `ferrosweep tweaks undo <ID>`.");
+        }
+        TweaksCmd::Apply { id } => {
+            tweaks::apply(&*sys, &store, &id)?;
+            let t = tweaks::catalog().iter().find(|t| t.id == id);
+            println!(
+                "Applied {}. It takes effect {}. Undo with `ferrosweep tweaks undo {id}`.",
+                t.map_or(id.as_str(), |t| t.name),
+                t.map_or("at once", |t| t.applies)
+            );
+        }
+        TweaksCmd::Undo { id } => {
+            tweaks::undo(&*sys, &store, &id)?;
+            println!("Undone: the settings {id} changed are back as they were.");
+        }
+        TweaksCmd::UndoAll => {
+            let ids = tweaks::undo_all(&*sys, &store)?;
+            if ids.is_empty() {
+                println!("No tweaks to undo.");
+            } else {
+                println!("Undone: {}.", ids.join(", "));
+            }
+        }
     }
     Ok(())
 }

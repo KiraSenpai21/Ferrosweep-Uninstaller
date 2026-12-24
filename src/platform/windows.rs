@@ -104,14 +104,62 @@ pub fn list_apps() -> Result<Vec<InstalledApp>> {
                 display_icon: get_str(&k, "DisplayIcon"),
                 is_msi,
                 is_system,
+                store: None,
             });
         }
     }
+    apps.extend(list_store_apps());
     Ok(apps)
 }
 
 pub fn is_still_installed(app: &InstalledApp) -> bool {
+    if let Some(pkg) = &app.store {
+        // Windows keeps a key per package the user has; it goes on removal.
+        return open(&RegPath::new(
+            Hive::CurrentUser,
+            crate::store::repository_key(pkg),
+        ))
+        .is_ok();
+    }
     app.registry_key.as_ref().is_some_and(|k| open(k).is_ok())
+}
+
+/// Folders Windows manages itself; nothing in them is ever removed.
+pub fn untouchable_dirs() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    for var in ["ProgramW6432", "ProgramFiles"] {
+        if let Some(pf) = env_path(var) {
+            v.push(pf.join("WindowsApps"));
+        }
+    }
+    if let Some(root) = env_path("SystemRoot") {
+        v.push(root.join("WinSxS"));
+        v.push(root.join("SystemApps"));
+    }
+    v
+}
+
+/// The current user's Microsoft Store apps, through Windows' package
+/// manager. An empty list if that fails (for example on Windows Server
+/// without the Store).
+fn list_store_apps() -> Vec<InstalledApp> {
+    let out = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            crate::store::LIST_SCRIPT,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            crate::store::parse_list(&String::from_utf8_lossy(&o.stdout)).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Administrator rights are needed to change machine-wide programs.
@@ -1495,7 +1543,28 @@ fn load_icon(path: &str, index: i32, size: u32) -> Option<crate::model::Icon> {
 
 /// The program's icon, from (in order) the icon it registered, Windows
 /// Installer's record of it, or an .exe named after it in its folder.
+/// A Store app's logo (a PNG inside its package folder).
+fn store_logo(pkg: &crate::model::StorePackage) -> Option<crate::model::Icon> {
+    let logo = pkg.logo.as_ref()?;
+    let dir = logo.parent()?;
+    let files: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    let file = dir.join(crate::store::pick_logo(logo, &files)?);
+    let img = image::open(&file).ok()?.into_rgba8();
+    Some(crate::model::Icon {
+        width: img.width(),
+        height: img.height(),
+        rgba: img.into_raw(),
+    })
+}
+
 pub fn app_icon(app: &InstalledApp, size: u32) -> Option<crate::model::Icon> {
+    if let Some(pkg) = &app.store {
+        return store_logo(pkg);
+    }
     let mut specs: Vec<String> = app.display_icon.iter().cloned().collect();
     if let Some(packed) = winfmt::msi_packed_guid(&app.id) {
         for (hive, base) in [

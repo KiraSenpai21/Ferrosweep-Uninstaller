@@ -89,6 +89,12 @@ $info = & $Exe info widgetron | Out-String
 $m = [regex]::Match($info, 'Icon:\s+32 x 32 pixels, (\d+) visible')
 Check ($m.Success -and [int]$m.Groups[1].Value -gt 100) "program icon extracted ($($m.Value))"
 
+# --- the full list, including Microsoft Store apps, is valid JSON
+$all = & $Exe list --all --json | Out-String
+$parsed = $all | ConvertFrom-Json
+$storeApps = @($parsed | Where-Object { $_.store })
+Check ($LASTEXITCODE -eq 0 -and $parsed.Count -gt 0) "full program list readable ($($parsed.Count) programs, $($storeApps.Count) Store apps)"
+
 # --- listing and scanning
 $list = & $Exe list widgetron | Out-String
 Write-Host $list
@@ -177,5 +183,41 @@ Check ($LASTEXITCODE -eq 0 -and (Test-Path $old)) 'cleaner dry run changes nothi
 Check (-not (Test-Path $old)) 'cleaner removed an old temporary file'
 Check (Test-Path $new) 'cleaner kept a fresh temporary file'
 Remove-Item $new
+
+# --- tweaks: apply, then undo puts the exact previous values back
+$env:FERROSWEEP_TWEAKS_FILE = Join-Path $env:RUNNER_TEMP 'ferrosweep-tweaks.json'
+$adv = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+$desk = 'HKCU:\Control Panel\Desktop'
+$beforeExt = (Get-ItemProperty $adv -Name HideFileExt -ErrorAction SilentlyContinue).HideFileExt
+$beforeMenu = (Get-ItemProperty $desk -Name MenuShowDelay -ErrorAction SilentlyContinue).MenuShowDelay
+$tweakList = & $Exe tweaks list | Out-String
+Check ($tweakList -match 'file-extensions' -and $tweakList -match 'menu-delay') 'tweaks listed'
+& $Exe tweaks apply file-extensions | Out-Null
+& $Exe tweaks apply menu-delay | Out-Null
+Check ((Get-ItemProperty $adv).HideFileExt -eq 0) 'tweak applied: file extensions shown'
+Check ((Get-ItemProperty $desk).MenuShowDelay -eq '100') 'tweak applied: faster menus'
+& $Exe tweaks undo-all | Out-Null
+$afterExt = (Get-ItemProperty $adv -Name HideFileExt -ErrorAction SilentlyContinue).HideFileExt
+$afterMenu = (Get-ItemProperty $desk -Name MenuShowDelay -ErrorAction SilentlyContinue).MenuShowDelay
+Check ("$afterExt" -eq "$beforeExt") "tweak undone: HideFileExt back to '$beforeExt'"
+Check ("$afterMenu" -eq "$beforeMenu") "tweak undone: MenuShowDelay back to '$beforeMenu'"
+
+# --- startup recommendations: switch off, then revert
+$env:FERROSWEEP_CONFIG_DIR = Join-Path $env:RUNNER_TEMP 'ferrosweep-config'
+Set-ItemProperty $runKey FerrosweepTestUpdater 'C:\Windows\System32\notepad.exe --updater'
+$recs = & $Exe startup recommend | Out-String
+Check ($recs -match 'FerrosweepTestUpdater') 'updater recommended for switching off'
+& $Exe startup apply-recommended | Out-Null
+$flag = (Get-ItemProperty $approved -Name FerrosweepTestUpdater).FerrosweepTestUpdater
+Check ($flag[0] -eq 3) 'recommended entry switched off'
+& $Exe startup revert | Out-Null
+$flag = (Get-ItemProperty $approved -Name FerrosweepTestUpdater).FerrosweepTestUpdater
+Check ($flag[0] -eq 2) 'revert turned it back on'
+Remove-ItemProperty $runKey -Name FerrosweepTestUpdater
+Remove-ItemProperty $approved -Name FerrosweepTestUpdater -ErrorAction SilentlyContinue
+
+# --- the program list as CSV
+$csv = & $Exe list --csv | Out-String
+Check ($csv.StartsWith('Name,Version,Publisher')) 'program list exported as CSV'
 
 Write-Host 'All end-to-end checks passed.'
